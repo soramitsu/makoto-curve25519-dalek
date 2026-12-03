@@ -1,0 +1,7 @@
+/// Iroha admission requires a canonical, nonidentity point of prime order.
+pub fn is_prime_order_key(key: &[u8; 32]) -> bool;
+
+/// Variable-time Ed25519 public verification equation used by Dalek verify_strict.
+/// Supply the unreduced SHA-512 challenge over the exact encoded R, key and message.
+/// For Iroha admission, also call is_prime_order_key on the signer.
+pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool;

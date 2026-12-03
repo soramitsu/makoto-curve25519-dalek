@@ -1,0 +1,54 @@
+fn fill(out: &mut [u8]) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len()
+        decreases out.len() - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        out[i] = byte;
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let count = match read_byte() {
+        Some(v) => v,
+        None => {
+            return 1;
+        }
+    };
+    let mut left = count;
+    while left > 0
+        decreases left
+    {
+        let mut key = [0u8; 32];
+        let mut r = [0u8; 32];
+        let mut s = [0u8; 32];
+        let mut h = [0u8; 64];
+        let a = fill(&mut key);
+        let b = fill(&mut r);
+        let c = fill(&mut s);
+        let d = fill(&mut h);
+        if !a || !b || !c || !d {
+            return 2;
+        }
+        let admitted = edwards::is_prime_order_key(&key);
+        let equation = edwards::verify_equation(&key, &r, &s, &h);
+        print_uint(if admitted { 1 } else { 0 });
+        print_uint(if equation { 1 } else { 0 });
+        println();
+        left -= 1;
+    }
+    let end = read_byte();
+    if end == None { 0 } else { 3 }
+}
