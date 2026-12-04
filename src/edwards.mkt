@@ -222,30 +222,41 @@ fn minus(a: Field, b: Field) -> Field {
     normalize(out)
 }
 
+// The ten-term convolution is grouped by destination limb. The lower
+// half of columns supplies coefficients that wrap at bit 255 (factor 19).
+// An even destination pairs odd offsets together, consuming one extra bit.
+// Canonical limbs are below 2^26. Even the ten largest weighted terms sum
+// to less than 2^61, so these u64 products and sums cannot wrap.
 fn product(a: Field, b: Field) -> Field {
-    let mut out = ZERO;
+    let mut columns = [0u64; 20];
+    let mut even_row = a;
     let mut i: usize = 0;
     while i < 10
-        invariant i <= 10
         decreases 10 - i
     {
-        let mut j: usize = 0;
-        while j < 10
-            invariant j <= 10
-            decreases 10 - j
-        {
-            // Two odd limb offsets include one extra bit. Indices beyond
-            // nine wrap by 2^255 = 19. Each sum has ten terms at most.
-            let mut term = a[i] * b[j];
-            if i % 2 == 1 && j % 2 == 1 {
-                term *= 2;
-            }
-            if i + j >= 10 {
-                term *= 19;
-            }
-            out[(i + j) % 10] += term;
-            j += 1;
+        columns[i] = b[i] *% 19;
+        columns[10 + i] = b[i];
+        if i % 2 == 1 {
+            even_row[i] = a[i] *% 2;
         }
+        i += 1;
+    }
+    let mut out = ZERO;
+    i = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        let row = if i % 2 == 0 { even_row } else { a };
+        out[i] = row[0] *% columns[i + 10]
+            +% row[1] *% columns[i + 9]
+            +% row[2] *% columns[i + 8]
+            +% row[3] *% columns[i + 7]
+            +% row[4] *% columns[i + 6]
+            +% row[5] *% columns[i + 5]
+            +% row[6] *% columns[i + 4]
+            +% row[7] *% columns[i + 3]
+            +% row[8] *% columns[i + 2]
+            +% row[9] *% columns[i + 1];
         i += 1;
     }
     normalize(out)
