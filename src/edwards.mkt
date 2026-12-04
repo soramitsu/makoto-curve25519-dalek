@@ -1,4 +1,4 @@
-// Public Edwards25519 arithmetic. Coordinates use little-endian limbs
+// Edwards25519 arithmetic. Coordinates use little-endian limbs
 // of alternating width 26 and 25. All arithmetic returns canonical residues.
 type Field = [u64; 10];
 
@@ -166,24 +166,33 @@ fn normalize(input: Field) -> Field {
         }
         pass += 1;
     }
-    // Only the top nineteen representatives require a subtraction.
-    let p = MODULUS;
-    if a[0] < p[0] {
-        return a;
-    }
-    let mut i: usize = 1;
+    // Adding 19 overflows bit 254 exactly when the representative is >= p.
+    // Select the reduced limbs with a mask because signing also uses this path.
+    let mut reduced = ZERO;
+    let mut carry: u64 = 19;
+    let mut i: usize = 0;
     while i < 10
-        invariant i <= 10
         decreases 10 - i
     {
-        if a[i] != p[i] {
-            return a;
-        }
+        let v = a[i] + carry;
+        let bits = width(i);
+        reduced[i] = v & ((1u64 << bits) - 1);
+        carry = v >> bits;
         i += 1;
     }
-    let mut reduced = ZERO;
-    reduced[0] = a[0] - p[0];
-    reduced
+    select_field(a, reduced, 0u64 -% carry)
+}
+
+fn select_field(a: Field, b: Field, mask: u64) -> Field {
+    let mut out = ZERO;
+    let mut i: usize = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        out[i] = a[i] ^ ((a[i] ^ b[i]) & mask);
+        i += 1;
+    }
+    out
 }
 
 fn plus(a: Field, b: Field) -> Field {
@@ -379,7 +388,7 @@ fn below_order(scalar: &[u8; 32]) -> bool {
 
 // At each step the previous residue is below L, so doubling and appending
 // one bit fits in 254 bits and needs at most one subtraction of L.
-fn reduce_challenge(wide: &[u8; 64]) -> [u8; 32] {
+pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
     let mut residue = [0u8; 32];
     let order = ORDER;
     let mut bit: usize = 512;
@@ -398,18 +407,24 @@ fn reduce_challenge(wide: &[u8; 64]) -> [u8; 32] {
             carry = previous >> 7;
             i += 1;
         }
-        if !below_order(&residue) {
-            let mut borrow: u16 = 0;
-            i = 0;
-            while i < 32
-                invariant i <= 32
-                decreases 32 - i
-            {
-                let word = 256 + (residue[i] as u16) - (order[i] as u16) - borrow;
-                residue[i] = word as% u8;
-                borrow = 1 - (word >> 8);
-                i += 1;
-            }
+        let mut diff = [0u8; 32];
+        let mut borrow: u16 = 0;
+        i = 0;
+        while i < 32
+            decreases 32 - i
+        {
+            let value = 256u16 + (residue[i] as u16) - (order[i] as u16) - borrow;
+            diff[i] = (value & 255) as u8;
+            borrow = 1 - (value >> 8);
+            i += 1;
+        }
+        let mask = (borrow as u8) -% 1u8;
+        i = 0;
+        while i < 32
+            decreases 32 - i
+        {
+            residue[i] ^= (residue[i] ^ diff[i]) & mask;
+            i += 1;
         }
     }
     residue
@@ -417,6 +432,86 @@ fn reduce_challenge(wide: &[u8; 64]) -> [u8; 32] {
 
 // Public scalars only. A joint scan shares the 253 doublings of sB and kP.
 // Both inputs are at most L. The subgroup test deliberately passes L itself.
+// Compute (a*b+c) in radix 256 before reduction. Each accumulator
+// contains at most 32 products of bytes plus the carry from its neighbor.
+pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    let mut limbs = [0u32; 64];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        limbs[i] += c[i] as u32;
+        let mut j: usize = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            limbs[i + j] += (a[i] as u32) * (b[j] as u32);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut wide = [0u8; 64];
+    let mut carry: u32 = 0;
+    i = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        let v = limbs[i] + carry;
+        wide[i] = (v & 255) as u8;
+        carry = v >> 8;
+        i += 1;
+    }
+    reduce_scalar(&wide)
+}
+
+fn compress(p: Point) -> [u8; 32] {
+    // Raise Z to p-2 using the existing (p-5)/8 addition chain.
+    let inverse = product(square_n(sqrt_power(p.z), 3), product(product(p.z, p.z), p.z));
+    let x = product(p.x, inverse);
+    let y = product(p.y, inverse);
+    let mut out = [0u8; 32];
+    let mut bit: usize = 0;
+    let mut i: usize = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        let bits = width(i);
+        let mut j: u32 = 0;
+        while j < bits
+            decreases bits - j
+        {
+            let v = ((y[i] >> j) & 1) as u8;
+            out[bit / 8] |= v << ((bit % 8) as u32);
+            bit += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    out[31] |= ((x[0] & 1) as u8) << 7;
+    out
+}
+
+pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
+    let mut p = identity();
+    let mut bit: usize = 256;
+    while bit > 0
+        decreases bit
+    {
+        bit -= 1;
+        let doubled = add(p, p);
+        let with_base = add(doubled, BASE);
+        let digit = (scalar[bit / 8] >> ((bit % 8) as u32)) & 1;
+        let mask = 0u64 -% (digit as u64);
+        p = Point {
+            x: select_field(doubled.x, with_base.x, mask),
+            y: select_field(doubled.y, with_base.y, mask),
+            z: select_field(doubled.z, with_base.z, mask),
+            t: select_field(doubled.t, with_base.t, mask),
+        };
+    }
+    compress(p)
+}
+
 fn linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
     let both = add(BASE, point);
     let mut sum = identity();
@@ -474,7 +569,7 @@ pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[
     if small_order(signer) || small_order(nonce) {
         return false;
     }
-    let k = reduce_challenge(&challenge);
+    let k = reduce_scalar(&challenge);
     same(linear(&s, &k, negate(signer)), nonce)
 }
 
@@ -570,6 +665,23 @@ fn full_width_reduction() {
         153,
         3,
     ];
-    let reduced = reduce_challenge(&wide);
+    let reduced = reduce_scalar(&wide);
     assert reduced == expected;
+}
+
+#[test]
+fn secret_scalar_operations_on_group_boundaries() {
+    let zero = [0u8; 32];
+    let mut one = zero;
+    one[0] = 1;
+    let mut two = zero;
+    two[0] = 2;
+    let order = ORDER;
+    let unity = compress(identity());
+    let base = compress(BASE);
+    let mut expected = [102u8; 32];
+    expected[0] = 88;
+    assert unity == one && expected == base;
+    let value = scalar_mul_add(&order, &order, &two);
+    assert value == two;
 }

@@ -1,18 +1,11 @@
-# Edwards25519 verification for Makoto
+# Edwards25519 arithmetic for Makoto
 
-This [Apache-2.0](LICENSE) Kamotsu library implements the public arithmetic
-needed from Rust `curve25519-dalek` 5.0.0 for Ed25519 verification. The Makoto
-library has no dependencies. Rust is used only by the comparison tests.
-
-**Use public inputs only.** Execution time depends on the inputs. This package
-has no signing, key agreement, Ristretto or batch verification API. It has
-not undergone independent cryptographic review.
+This [Apache-2.0](LICENSE) Kamotsu library implements Edwards25519 point and scalar operations used by Iroha's Ed25519 signer and verifier. It is compared with Rust `curve25519-dalek` 5.0.0. The Makoto library has no dependencies.
 
 ## API
 
-The [edwards module](src/edwards.spec.mkt) exposes two predicates.
-
-- `is_prime_order_key(key)` checks that the bytes canonically encode a
+- `basepoint_bytes` returns the compressed point for a little-endian scalar. It uses a fixed 256-round schedule, complete point additions and mask-based selection. `reduce_scalar` and `scalar_mul_add` perform modular scalar arithmetic with fixed loop counts. The generated machine code has not undergone an independent timing audit.
+- The variable-time public-input predicate `is_prime_order_key(key)` checks that the bytes canonically encode a
   nonidentity point A with [L]A equal to the identity, where L is the
   prime subgroup order.
 - `verify_equation(key, r, s, challenge)` checks the group equation used by
