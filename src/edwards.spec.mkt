@@ -14,3 +14,7 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32];
 
 /// Return the canonical scalar (a*b+c) modulo the group order.
 pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32];
+
+/// RFC 7748 Montgomery u-coordinate multiplication with scalar clamping.
+/// Accepts all 32-byte encodings, ignores u's high bit and reduces modulo p.
+pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32];

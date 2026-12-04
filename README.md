@@ -26,6 +26,11 @@ The [implementation](src/edwards.mkt) uses ten alternating 26-bit and 25-bit
 limbs modulo 2²⁵⁵ − 19, bounded unsigned 64-bit products, extended Edwards
 coordinates and a joint binary scalar scan. All buffers have fixed sizes.
 
+The package also exports `edwards::montgomery_mul_clamped` for the RFC 7748
+Montgomery u-coordinate operation. It shares field reduction, inversion and
+serialization with Edwards arithmetic. The [X25519 consumer](https://github.com/soramitsu/makoto-x25519-dalek)
+compares complete public keys, shared secrets and contributory decisions with Rust.
+
 ## Tests
 
 Run these commands from the package directory with Kamotsu on the path.

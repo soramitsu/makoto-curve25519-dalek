@@ -464,11 +464,12 @@ pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     reduce_scalar(&wide)
 }
 
-fn compress(p: Point) -> [u8; 32] {
-    // Raise Z to p-2 using the existing (p-5)/8 addition chain.
-    let inverse = product(square_n(sqrt_power(p.z), 3), product(product(p.z, p.z), p.z));
-    let x = product(p.x, inverse);
-    let y = product(p.y, inverse);
+// Fermat inversion over the field, mapping zero to zero.
+fn invert(z: Field) -> Field {
+    product(square_n(sqrt_power(z), 3), product(product(z, z), z))
+}
+
+fn encode_field(y: Field) -> [u8; 32] {
     let mut out = [0u8; 32];
     let mut bit: usize = 0;
     let mut i: usize = 0;
@@ -487,8 +488,57 @@ fn compress(p: Point) -> [u8; 32] {
         }
         i += 1;
     }
+    out
+}
+
+fn compress(p: Point) -> [u8; 32] {
+    let reciprocal = invert(p.z);
+    let x = product(p.x, reciprocal);
+    let mut out = encode_field(product(p.y, reciprocal));
     out[31] |= ((x[0] & 1) as u8) << 7;
     out
+}
+
+// RFC 7748 section 5. The loop bounds, indices and scalar-clamping
+// branches depend only on the public bit position. Both swaps use masks.
+pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32] {
+    let u = normalize(y_limbs(&coordinate));
+    let a24: Field = [121665, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut x2 = ONE;
+    let mut z2 = ZERO;
+    let mut x3 = u;
+    let mut z3 = ONE;
+    let mut previous: u8 = 0;
+    let mut bit: usize = 255;
+    while bit > 0
+        decreases bit
+    {
+        bit -= 1;
+        let digit = if bit == 254 {
+            1u8
+        } else {
+            if bit < 3 { 0u8 } else { (scalar[bit / 8] >> ((bit % 8) as u32)) & 1 }
+        };
+        let mask = 0u64 -% ((previous ^ digit) as u64);
+        let x = select_field(x2, x3, mask);
+        let z = select_field(z2, z3, mask);
+        let other_x = select_field(x3, x2, mask);
+        let other_z = select_field(z3, z2, mask);
+        previous = digit;
+        let a = plus(x, z);
+        let b = minus(x, z);
+        let aa = product(a, a);
+        let bb = product(b, b);
+        let e = minus(aa, bb);
+        let da = product(minus(other_x, other_z), a);
+        let cb = product(plus(other_x, other_z), b);
+        x3 = square_n(plus(da, cb), 1);
+        z3 = product(u, square_n(minus(da, cb), 1));
+        x2 = product(aa, bb);
+        z2 = product(e, plus(aa, product(a24, e)));
+    }
+    // The last bit is clamped to zero, so RFC 7748's final swap is the identity.
+    encode_field(product(x2, invert(z2)))
 }
 
 pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
@@ -684,4 +734,14 @@ fn secret_scalar_operations_on_group_boundaries() {
     assert unity == one && expected == base;
     let value = scalar_mul_add(&order, &order, &two);
     assert value == two;
+}
+
+#[test]
+fn montgomery_field_encoding_and_zero_inverse() {
+    let mut high_bit = [0u8; 32];
+    high_bit[31] = 128;
+    let ignored = y_limbs(&high_bit);
+    let one = encode_field(ONE);
+    let zero = invert(ZERO);
+    assert ignored == ZERO && zero == ZERO && one[0] == 1 && one[31] == 0;
 }
