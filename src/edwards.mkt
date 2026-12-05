@@ -852,38 +852,69 @@ fn radix16(scalar: &[u8; 32]) -> [i8; 64] {
     out
 }
 
-// digit * 256^row * B for a digit in [-8, 8], scanning all eight entries.
+// digit * 256^row * B for a digit in [-8, 8]. Every word of the row is read
+// and masked, so the memory access pattern does not depend on the digit.
 fn select_base(table: &[u64], row: usize, digit: i8) -> Affine {
     let d = digit as i64;
     let negative = (d >> 63) as% u64;
     let magnitude = ((d as% u64) ^ negative) -% negative;
-    let mut plus = ONE;
-    let mut minus = ONE;
-    let mut xy2d = ZERO;
+    // A zero digit selects the identity (1, 1, 0).
+    let mut p0 = eq_mask(magnitude, 0) & 1;
+    let mut p1: u64 = 0;
+    let mut p2: u64 = 0;
+    let mut p3: u64 = 0;
+    let mut p4: u64 = 0;
+    let mut m0 = p0;
+    let mut m1: u64 = 0;
+    let mut m2: u64 = 0;
+    let mut m3: u64 = 0;
+    let mut m4: u64 = 0;
+    let mut t0: u64 = 0;
+    let mut t1: u64 = 0;
+    let mut t2: u64 = 0;
+    let mut t3: u64 = 0;
+    let mut t4: u64 = 0;
+    let start = 120 * row;
+    if start + 120 > table.len() {
+        return Affine { plus: ONE, minus: ONE, xy2d: ZERO };
+    }
     let mut j: usize = 0;
     while j < 8
         decreases 8 - j
     {
-        let entry = affine_at(&table, 8 * row + j);
         let mask = eq_mask(magnitude, (j + 1) as u64);
-        plus = select_fe(plus, entry.plus, mask);
-        minus = select_fe(minus, entry.minus, mask);
-        xy2d = select_fe(xy2d, entry.xy2d, mask);
+        let at = start + 15 * j;
+        p0 |= table[at] & mask;
+        p1 |= table[at + 1] & mask;
+        p2 |= table[at + 2] & mask;
+        p3 |= table[at + 3] & mask;
+        p4 |= table[at + 4] & mask;
+        m0 |= table[at + 5] & mask;
+        m1 |= table[at + 6] & mask;
+        m2 |= table[at + 7] & mask;
+        m3 |= table[at + 8] & mask;
+        m4 |= table[at + 9] & mask;
+        t0 |= table[at + 10] & mask;
+        t1 |= table[at + 11] & mask;
+        t2 |= table[at + 12] & mask;
+        t3 |= table[at + 13] & mask;
+        t4 |= table[at + 14] & mask;
         j += 1;
     }
-    let swapped_plus = select_fe(plus, minus, negative);
-    let swapped_minus = select_fe(minus, plus, negative);
+    let plus = [p0, p1, p2, p3, p4];
+    let minus = [m0, m1, m2, m3, m4];
+    let xy2d = [t0, t1, t2, t3, t4];
     Affine {
-        plus: swapped_plus,
-        minus: swapped_minus,
+        plus: select_fe(plus, minus, negative),
+        minus: select_fe(minus, plus, negative),
         xy2d: select_fe(xy2d, fe_neg(xy2d), negative),
     }
 }
 
 // [s]B for a secret scalar below 2^255: 64 mixed additions and 4 doublings.
-fn mul_base(scalar: &[u8; 32]) -> Point {
+// The caller binds BASE_RADIX16 once and lends it.
+fn mul_base(table: &[u64], scalar: &[u8; 32]) -> Point {
     let e = radix16(&scalar);
-    let table = BASE_RADIX16;
     let mut h = identity();
     let mut i: usize = 1;
     while i < 64
@@ -1077,6 +1108,13 @@ fn below_order(scalar: &[u8; 32]) -> bool {
 // Public API.
 
 pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
+    let table = BASE_RADIX16;
+    let reduced = reduced_scalar(&scalar);
+    compress(projective(mul_base(&table, &reduced)))
+}
+
+// A scalar below 2^256 reduced modulo the group order.
+fn reduced_scalar(scalar: &[u8; 32]) -> [u8; 32] {
     let mut wide = [0u8; 64];
     let mut i: usize = 0;
     while i < 32
@@ -1085,8 +1123,36 @@ pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
         wide[i] = scalar[i];
         i += 1;
     }
-    let reduced = reduce_scalar(&wide);
-    compress(projective(mul_base(&reduced)))
+    reduce_scalar(&wide)
+}
+
+pub fn basepoint_bytes_pair(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
+    let table = BASE_RADIX16;
+    let a = reduced_scalar(&first);
+    let b = reduced_scalar(&second);
+    let p = mul_base(&table, &a);
+    let q = mul_base(&table, &b);
+    // Montgomery's trick: one inversion serves both Z coordinates, which are
+    // nonzero for every point in extended coordinates.
+    let inverse = invert(fe_mul(p.z, q.z));
+    let p_inverse = fe_mul(inverse, q.z);
+    let q_inverse = fe_mul(inverse, p.z);
+    let px = fe_mul(p.x, p_inverse);
+    let qx = fe_mul(q.x, q_inverse);
+    let p_bytes = fe_to_bytes(fe_mul(p.y, p_inverse));
+    let q_bytes = fe_to_bytes(fe_mul(q.y, q_inverse));
+    let mut out = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = p_bytes[i];
+        out[i + 32] = q_bytes[i];
+        i += 1;
+    }
+    out[31] |= (fe_parity(px) as u8) << 7;
+    out[63] |= (fe_parity(qx) as u8) << 7;
+    out
 }
 
 pub fn is_prime_order_key(key: &[u8; 32]) -> bool {
@@ -1344,12 +1410,34 @@ fn variable_and_fixed_base_products_agree() {
         i += 1;
     }
     scalar[31] = 15;
-    let fixed = compress(projective(mul_base(&scalar)));
+    let table = BASE_RADIX16;
+    let fixed = compress(projective(mul_base(&table, &scalar)));
     let variable = compress(scalar_mul_vartime(&scalar, base_point()));
     let zero = [0u8; 32];
     let joint = compress(double_scalar_base(&scalar, base_point(), &zero));
     let split = compress(double_scalar_base(&zero, base_point(), &scalar));
     assert fixed == variable && fixed == joint && fixed == split;
+}
+
+#[test]
+fn paired_fixed_base_products_share_an_inversion() {
+    let mut low = [0u8; 32];
+    low[0] = 9;
+    let mut full = [255u8; 32];
+    full[0] = 3;
+    let pair = basepoint_bytes_pair(&low, &full);
+    let first = basepoint_bytes(&low);
+    let second = basepoint_bytes(&full);
+    let mut both = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        both[i] = first[i];
+        both[i + 32] = second[i];
+        i += 1;
+    }
+    assert pair == both;
 }
 const D: [u64; 5] = [
     929955233495203,

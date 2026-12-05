@@ -11,6 +11,9 @@ This [Apache-2.0](LICENSE) Kamotsu library implements Edwards25519 point and sca
   candidates with masks and negates by mask, so the memory access pattern
   and branch sequence are independent of the scalar. `reduce_scalar` and
   `scalar_mul_add` use ref10 signed 21-bit digits with fixed loop counts.
+  `basepoint_bytes_pair(first, second)` returns both encodings, concatenated,
+  with one inversion shared through Montgomery's trick; Ed25519 signing uses
+  it for the key and the nonce point.
   The generated machine code has not undergone an independent timing audit.
 - The variable-time public-input predicate `is_prime_order_key(key)` checks
   that the bytes canonically encode a nonidentity point A with [L]A equal to

@@ -14,6 +14,10 @@ pub fn verify_prime_order(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge:
 /// Return the canonical compressed encoding of a fixed-base scalar product.
 pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32];
 
+/// The two encodings basepoint_bytes(first) and basepoint_bytes(second),
+/// concatenated, computed with one shared inversion.
+pub fn basepoint_bytes_pair(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64];
+
 /// Reduce a little-endian 512-bit integer modulo the group order.
 pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32];
 
