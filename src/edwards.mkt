@@ -1253,6 +1253,1197 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 
     fe_to_bytes(fe_mul(x2, invert(z2)))
 }
 
+// Batch verification. Every input below is public, so the code branches and
+// indexes on scalar digits.
+
+// Two squaring chains interleaved: each fills the multiplier latency of the
+// other, which a single chain of dependent squarings leaves idle.
+fn square_n_pair(pair: FePair, n: usize) -> FePair {
+    let mut v = pair.first;
+    let mut w = pair.second;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let d0 = v[0] *% 2;
+        let d1 = v[1] *% 2;
+        let d2 = v[2] *% 2;
+        let d3 = v[3] *% 2;
+        let v3 = v[3] *% 19;
+        let v4 = v[4] *% 19;
+        let e0 = w[0] *% 2;
+        let e1 = w[1] *% 2;
+        let e2 = w[2] *% 2;
+        let e3 = w[3] *% 2;
+        let w3 = w[3] *% 19;
+        let w4 = w[4] *% 19;
+        let c0 = mac(mac(multiply_add(v[0], v[0], 0, 0), d1, v4), d2, v3);
+        let f0 = mac(mac(multiply_add(w[0], w[0], 0, 0), e1, w4), e2, w3);
+        let c1 = mac(mac(multiply_add(d0, v[1], 0, 0), v[3], v3), d2, v4);
+        let f1 = mac(mac(multiply_add(e0, w[1], 0, 0), w[3], w3), e2, w4);
+        let c2 = mac(mac(multiply_add(d0, v[2], 0, 0), v[1], v[1]), d3, v4);
+        let f2 = mac(mac(multiply_add(e0, w[2], 0, 0), w[1], w[1]), e3, w4);
+        let c3 = mac(mac(multiply_add(d0, v[3], 0, 0), d1, v[2]), v[4], v4);
+        let f3 = mac(mac(multiply_add(e0, w[3], 0, 0), e1, w[2]), w[4], w4);
+        let c4 = mac(mac(multiply_add(d0, v[4], 0, 0), d1, v[3]), v[2], v[2]);
+        let f4 = mac(mac(multiply_add(e0, w[4], 0, 0), e1, w[3]), w[2], w[2]);
+        v = carry_columns(c0, c1, c2, c3, c4);
+        w = carry_columns(f0, f1, f2, f3, f4);
+        i += 1;
+    }
+    FePair { first: v, second: w }
+}
+
+fn mul_pair(a: FePair, b: FePair) -> FePair {
+    FePair { first: fe_mul(a.first, b.first), second: fe_mul(a.second, b.second) }
+}
+
+// (a^(2^252 - 3), b^(2^252 - 3)) with the addition chain of pow22501.
+fn pow_p58_pair(a: Fe, b: Fe) -> FePair {
+    let x = FePair { first: a, second: b };
+    let t0 = square_n_pair(x, 1); // 2
+    let t1 = square_n_pair(t0, 2); // 8
+    let t2 = mul_pair(x, t1); // 9
+    let t3 = mul_pair(t0, t2); // 11
+    let t4 = square_n_pair(t3, 1); // 22
+    let t5 = mul_pair(t2, t4); // 2^5 - 1
+    let t7 = mul_pair(square_n_pair(t5, 5), t5); // 2^10 - 1
+    let t9 = mul_pair(square_n_pair(t7, 10), t7); // 2^20 - 1
+    let t11 = mul_pair(square_n_pair(t9, 20), t9); // 2^40 - 1
+    let t13 = mul_pair(square_n_pair(t11, 10), t7); // 2^50 - 1
+    let t15 = mul_pair(square_n_pair(t13, 50), t13); // 2^100 - 1
+    let t17 = mul_pair(square_n_pair(t15, 100), t15); // 2^200 - 1
+    let t19 = mul_pair(square_n_pair(t17, 50), t13); // 2^250 - 1
+    mul_pair(square_n_pair(t19, 2), x)
+}
+
+// sqrt_or_twice(z) given p = z^((p-5)/8).
+fn root_from(z: Fe, p: Fe) -> Root {
+    let r = fe_mul(p, z);
+    let square = fe_sq(r);
+    let ri = fe_mul(r, SQRT_M1);
+    if fe_eq(square, z) {
+        Root { value: r, square: true }
+    } else if fe_eq(square, fe_neg(z)) {
+        Root { value: ri, square: true }
+    } else if fe_eq(square, fe_mul(SQRT_M1, z)) {
+        Root { value: fe_sub(r, ri), square: false }
+    } else {
+        Root { value: fe_add(r, ri), square: false }
+    }
+}
+
+// recover_x(y^2, sign) with u = y^2 - 1, v = d y^2 + 1, v3 = v^3 and
+// p = (u v^7)^((p-5)/8) supplied.
+fn x_from(u: Fe, v: Fe, v3: Fe, p: Fe, sign: u64) -> Option<Fe> {
+    let mut x = fe_mul(fe_mul(u, v3), p);
+    let check = fe_mul(v, fe_sq(x));
+    if !fe_eq(check, u) {
+        if !fe_eq(check, fe_neg(u)) {
+            return None;
+        }
+        x = fe_mul(x, SQRT_M1);
+    }
+    if fe_parity(x) != sign {
+        x = fe_neg(x);
+    }
+    Some(x)
+}
+
+// The state of admitted() between its third and fourth exponentiations.
+#[derive(Copy)]
+struct Half {
+    up: Fe,
+    e: Fe,
+    e2: Fe,
+    wp: Fe,
+}
+
+fn half_start(y: Fe, delta: Fe, x: Fe, product: Fe) -> Half {
+    let u = fe_mul(A_MINUS_D, delta);
+    let root_u = fe_mul(x, product);
+    let e = fe_sub(ONE, y);
+    let e2 = fe_sq(e);
+    let twice_e = fe_add(e, e);
+    let up = fe_sub(
+        fe_add(fe_add(u, u), fe_mul(MONT_A, e2)),
+        fe_mul(fe_add(twice_e, twice_e), product),
+    );
+    Half { up: up, e: e, e2: e2, wp: fe_add(root_u, root_u) }
+}
+
+// The Miller value 2f whose quartic character decides divisibility by four.
+fn twice_f_of(h: Half, root: Root) -> Fe {
+    let mut v = root.value;
+    let mut wp = h.wp;
+    let mut e = h.e;
+    let mut e2 = h.e2;
+    if !root.square {
+        wp = fe_mul(wp, root.value);
+        v = fe_mul(SQRT_2_B_PRIME, e2);
+        e = fe_mul(e, root.value);
+        e2 = fe_sq(e);
+    }
+    let twice_half_u = fe_sub(fe_sub(fe_sq(v), fe_mul(MONT_A, e2)), fe_mul(v, wp));
+    let half_w = if root.square { v } else { fe_neg(v) };
+    fe_mul(twice_half_u, fe_sq(fe_add(half_w, fe_mul(SQRT_M1, fe_add(e, e)))))
+}
+
+#[derive(Copy)]
+struct PointPair {
+    ok: bool,
+    first: Point,
+    second: Point,
+}
+
+// admitted(first) and admitted(second) together, with each of the four
+// exponentiations of one point interleaved with the same step of the other.
+// ok is false unless both points are admitted.
+fn admitted_pair(first: &[u8; 32], second: &[u8; 32]) -> PointPair {
+    let none = PointPair { ok: false, first: identity(), second: identity() };
+    if !is_canonical_encoding(&first) || !is_canonical_encoding(&second) {
+        return none;
+    }
+    let ya = fe_from_bytes(&first);
+    let yb = fe_from_bytes(&second);
+    let ya2 = fe_sq(ya);
+    let yb2 = fe_sq(yb);
+    let delta_a = fe_sub(ONE, ya2);
+    let delta_b = fe_sub(ONE, yb2);
+    let denom_a = fe_add(ONE, fe_mul(D, ya2));
+    let denom_b = fe_add(ONE, fe_mul(D, yb2));
+    if fe_is_zero(delta_a) || fe_is_zero(ya) || fe_is_zero(delta_b) || fe_is_zero(yb) {
+        return none;
+    }
+    let ua = fe_sub(ya2, ONE);
+    let ub = fe_sub(yb2, ONE);
+    let va3 = fe_mul(fe_sq(denom_a), denom_a);
+    let vb3 = fe_mul(fe_sq(denom_b), denom_b);
+    let va7 = fe_mul(fe_sq(va3), denom_a);
+    let vb7 = fe_mul(fe_sq(vb3), denom_b);
+    let decoded = pow_p58_pair(fe_mul(ua, va7), fe_mul(ub, vb7));
+    let xa = match x_from(ua, denom_a, va3, decoded.first, (first[31] >> 7) as u64) {
+        Some(v) => v,
+        None => {
+            return none;
+        }
+    };
+    let xb = match x_from(ub, denom_b, vb3, decoded.second, (second[31] >> 7) as u64) {
+        Some(v) => v,
+        None => {
+            return none;
+        }
+    };
+    let za = fe_mul(fe_neg(A_MINUS_D), denom_a);
+    let zb = fe_mul(fe_neg(A_MINUS_D), denom_b);
+    let products = pow_p58_pair(za, zb);
+    let product_a = root_from(za, products.first);
+    let product_b = root_from(zb, products.second);
+    if !product_a.square || !product_b.square {
+        return none;
+    }
+    let ha = half_start(ya, delta_a, xa, product_a.value);
+    let hb = half_start(yb, delta_b, xb, product_b.value);
+    let halves = pow_p58_pair(ha.up, hb.up);
+    let fa = twice_f_of(ha, root_from(ha.up, halves.first));
+    let fb = twice_f_of(hb, root_from(hb.up, halves.second));
+    let quartic = pow_p58_pair(fa, fb);
+    if !fe_eq(fe_mul(fe_sq(quartic.first), fa), SQRT_M1) {
+        return none;
+    }
+    if !fe_eq(fe_mul(fe_sq(quartic.second), fb), SQRT_M1) {
+        return none;
+    }
+    PointPair {
+        ok: true,
+        first: Point { x: xa, y: ya, z: ONE, t: fe_mul(xa, ya) },
+        second: Point { x: xb, y: yb, z: ONE, t: fe_mul(xb, yb) },
+    }
+}
+
+fn put_fe(words: &mut [u64], at: usize, a: Fe) {
+    words[at] = a[0];
+    words[at + 1] = a[1];
+    words[at + 2] = a[2];
+    words[at + 3] = a[3];
+    words[at + 4] = a[4];
+}
+
+fn get_fe(words: &[u64], at: usize) -> Fe {
+    [words[at], words[at + 1], words[at + 2], words[at + 3], words[at + 4]]
+}
+
+fn put_point(words: &mut [u64], at: usize, p: Point) {
+    put_fe(&mut words, at, p.x);
+    put_fe(&mut words, at + 5, p.y);
+    put_fe(&mut words, at + 10, p.z);
+    put_fe(&mut words, at + 15, p.t);
+}
+
+fn get_point(words: &[u64], at: usize) -> Point {
+    Point {
+        x: get_fe(&words, at),
+        y: get_fe(&words, at + 5),
+        z: get_fe(&words, at + 10),
+        t: get_fe(&words, at + 15),
+    }
+}
+
+// The low 255 bits of bytes[at..at + 32], unreduced (each limb below 2^51).
+fn fe_at(bytes: &[u8], at: usize) -> Fe {
+    let w0 = load64(&bytes, at);
+    let w1 = load64(&bytes, at + 8);
+    let w2 = load64(&bytes, at + 16);
+    let w3 = load64(&bytes, at + 24);
+    [
+        w0 & MASK,
+        ((w0 >> 51) | (w1 <<% 13)) & MASK,
+        ((w1 >> 38) | (w2 <<% 26)) & MASK,
+        ((w2 >> 25) | (w3 <<% 39)) & MASK,
+        (w3 >> 12) & MASK,
+    ]
+}
+
+// The admitted key at keys[32 index]: its y is the key without the sign bit,
+// and admit_point stored its canonical x at xs[32 slot].
+fn stored_affine(keys: &[u8], index: usize, xs: &[u8], slot: usize) -> Point {
+    let x = fe_at(&xs, 32 * slot);
+    let y = fe_at(&keys, 32 * index);
+    Point { x: x, y: y, z: ONE, t: fe_mul(x, y) }
+}
+
+fn bytes32_at(bytes: &[u8], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = bytes[at + i];
+        i += 1;
+    }
+    out
+}
+
+// A scalar of 32 little-endian bytes as four words.
+fn scalar_words(bytes: &[u8], at: usize) -> [u64; 4] {
+    [load64(&bytes, at), load64(&bytes, at + 8), load64(&bytes, at + 16), load64(&bytes, at + 24)]
+}
+
+fn put_niels(table: &mut [u64], index: usize, n: Niels) {
+    let at = 20 * index;
+    put_fe(&mut table, at, n.plus);
+    put_fe(&mut table, at + 5, n.minus);
+    put_fe(&mut table, at + 10, n.z);
+    put_fe(&mut table, at + 15, n.t2d);
+}
+
+fn niels_in(table: &[u64], index: usize) -> Niels {
+    let at = 20 * index;
+    Niels {
+        plus: get_fe(&table, at),
+        minus: get_fe(&table, at + 5),
+        z: get_fe(&table, at + 10),
+        t2d: get_fe(&table, at + 15),
+    }
+}
+
+// Odd multiples P, 3P, ..., 15P as Niels points at indices 8 slot .. 8 slot + 7.
+fn store_odd_multiples(table: &mut [u64], slot: usize, p: Point) {
+    let p2 = to_extended(double(projective(p)));
+    let mut current = p;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let n = to_niels(current);
+        put_niels(&mut table, 8 * slot + i, n);
+        if i < 7 {
+            current = to_extended(add_niels(p2, n));
+        }
+        i += 1;
+    }
+}
+
+fn store_naf(nafs: &mut [i8], slot: usize, scalar: &[u8; 32], w: u32) {
+    let digits = wnaf(&scalar, w);
+    let at = 256 * slot;
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        nafs[at + i] = digits[i];
+        i += 1;
+    }
+}
+
+fn extend(r: Projective) -> Point {
+    Point { x: fe_mul(r.x, r.z), y: fe_mul(r.y, r.z), z: fe_sq(r.z), t: fe_mul(r.x, r.y) }
+}
+
+// Straus: the sum over slots j < m of [digits_j] P_j, plus [b] B, sharing all
+// doublings. Each slot has eight odd multiples and 256 width-5 NAF digits.
+fn straus_sum(m: usize, tables: &[u64], nafs: &[i8], b_naf: &[i8; 256]) -> Point {
+    let odd = BASE_ODD;
+    // The highest nonzero digit of any scalar bounds the doublings.
+    let mut top: usize = 256;
+    while top > 0 && b_naf[top - 1] == 0
+        decreases top
+    {
+        top -= 1;
+    }
+    let mut j: usize = 0;
+    while j < m
+        decreases m - j
+    {
+        let mut slot_top: usize = 256;
+        while slot_top > top && nafs[256 * j + slot_top - 1] == 0
+            decreases slot_top
+        {
+            slot_top -= 1;
+        }
+        top = slot_top;
+        j += 1;
+    }
+    let mut r = Projective { x: ZERO, y: ONE, z: ONE };
+    let mut i = top;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let mut t = double(r);
+        let mut j: usize = 0;
+        while j < m
+            decreases m - j
+        {
+            let d = nafs[256 * j + i];
+            if d > 0 {
+                t = add_niels(to_extended(t), niels_in(&tables, 8 * j + (d as usize) / 2));
+            } else if d < 0 {
+                t = sub_niels(to_extended(t), niels_in(&tables, 8 * j + ((-d) as usize) / 2));
+            }
+            j += 1;
+        }
+        let db = b_naf[i];
+        if db > 0 {
+            t = add_affine(to_extended(t), affine_at(&odd, (db as usize) / 2));
+        } else if db < 0 {
+            t = sub_affine(to_extended(t), affine_at(&odd, ((-db) as usize) / 2));
+        }
+        r = to_projective(t);
+    }
+    extend(r)
+}
+
+// Affine Niels (y + x, y - x, 2dxy) of an extended point with z = 1.
+fn affine_niels(p: Point) -> Affine {
+    Affine { plus: fe_add(p.y, p.x), minus: fe_sub(p.y, p.x), xy2d: fe_mul(p.t, D2) }
+}
+
+fn put_affine(words: &mut [u64], index: usize, a: Affine) {
+    let at = 15 * index;
+    put_fe(&mut words, at, a.plus);
+    put_fe(&mut words, at + 5, a.minus);
+    put_fe(&mut words, at + 10, a.xy2d);
+}
+
+// The extended point (2x, 2y, 2, 2xy) of an affine Niels point, or of its negation.
+fn from_affine(a: Affine, negative: bool) -> Point {
+    let t = fe_mul(a.xy2d, D_INV);
+    if negative {
+        Point { x: fe_sub(a.minus, a.plus), y: fe_add(a.plus, a.minus), z: TWO, t: fe_neg(t) }
+    } else {
+        Point { x: fe_sub(a.plus, a.minus), y: fe_add(a.plus, a.minus), z: TWO, t: t }
+    }
+}
+
+// Bits [start, start + c) of a scalar held in words[at..at + 4].
+fn window_bits(words: &[u64], at: usize, start: usize, c: u32) -> u64 {
+    let index = start / 64;
+    let shift = (start % 64) as u32;
+    let mut v: u64 = 0;
+    if index < 4 {
+        v = words[at + index] >> shift;
+        if shift + c > 64 && index + 1 < 4 {
+            v |= words[at + index + 1] <<% (64 - shift);
+        }
+    }
+    v & ((1u64 << c) - 1)
+}
+
+fn double_n(p: Point, n: u32) -> Point {
+    let mut r = projective(p);
+    let mut i: u32 = 1;
+    while i < n
+        decreases n - i
+    {
+        r = to_projective(double(r));
+        i += 1;
+    }
+    to_extended(double(r))
+}
+
+// Pippenger's bucket method over m affine Niels points and scalars below 2^253,
+// with signed radix-2^c digits computed window by window from the lowest. Each
+// window sum is kept and the windows are combined from the top at the end.
+fn pippenger_sum(
+    m: usize,
+    points: &[u64],
+    scalars: &[u64],
+    c: u32,
+    buckets: &mut [u64],
+    filled: &mut [u8],
+    carries: &mut [u8],
+    sums: &mut [u64],
+) -> Point {
+    let half: u64 = 1u64 << (c - 1);
+    let count = half as usize;
+    let windows = (254 + (c as usize) - 1) / (c as usize);
+    let mut i: usize = 0;
+    while i < m
+        decreases m - i
+    {
+        carries[i] = 0;
+        i += 1;
+    }
+    let mut w: usize = 0;
+    while w < windows
+        decreases windows - w
+    {
+        let mut b: usize = 0;
+        while b < count
+            decreases count - b
+        {
+            filled[b] = 0;
+            b += 1;
+        }
+        i = 0;
+        while i < m
+            decreases m - i
+        {
+            let digit = window_bits(&scalars, 4 * i, w * (c as usize), c) + (carries[i] as u64);
+            if digit != 0 {
+                let mut magnitude = digit;
+                let mut negative = false;
+                if digit >= half {
+                    carries[i] = 1;
+                    magnitude = (1u64 << c) - digit;
+                    negative = true;
+                } else {
+                    carries[i] = 0;
+                }
+                if magnitude != 0 {
+                    let slot = (magnitude - 1) as usize;
+                    let a = affine_at(&points, i);
+                    if filled[slot] == 0 {
+                        put_point(&mut buckets, 20 * slot, from_affine(a, negative));
+                        filled[slot] = 1;
+                    } else {
+                        let acc = get_point(&buckets, 20 * slot);
+                        let next = if negative { sub_affine(acc, a) } else { add_affine(acc, a) };
+                        put_point(&mut buckets, 20 * slot, to_extended(next));
+                    }
+                }
+            } else {
+                carries[i] = 0;
+            }
+            i += 1;
+        }
+        // The window sum is the sum of (b + 1) times bucket b, as running sums from the top.
+        let mut running = identity();
+        let mut total = identity();
+        let mut have_running = false;
+        let mut have_total = false;
+        b = count;
+        while b > 0
+            decreases b
+        {
+            b -= 1;
+            if filled[b] == 1 {
+                let bucket = get_point(&buckets, 20 * b);
+                running = if have_running { add(running, bucket) } else { bucket };
+                have_running = true;
+            }
+            if have_running {
+                total = if have_total { add(total, running) } else { running };
+                have_total = true;
+            }
+        }
+        put_point(&mut sums, 20 * w, total);
+        w += 1;
+    }
+    let mut acc = get_point(&sums, 20 * (windows - 1));
+    w = windows - 1;
+    while w > 0
+        decreases w
+    {
+        w -= 1;
+        acc = add(double_n(acc, c), get_point(&sums, 20 * w));
+    }
+    acc
+}
+
+fn pippenger_window(m: usize) -> u32 {
+    if m < 160 { 5 } else if m < 400 { 6 } else if m < 900 { 7 } else { 8 }
+}
+
+const STRAUS_SMALL: usize = 8;
+const STRAUS_LARGE: usize = 64;
+const PIPPENGER_LARGE: usize = 1024;
+
+// Admit every R of signatures lo..hi (at 64 i) into decoded points, in pairs.
+// The callback-free form writes each decoded R to rs[20 (i - lo)].
+fn admit_nonces(lo: usize, hi: usize, signatures: &[u8], rs: &mut [u64]) -> bool {
+    let mut i = lo;
+    while i + 1 < hi
+        decreases hi - i
+    {
+        let first = bytes32_at(&signatures, 64 * i);
+        let second = bytes32_at(&signatures, 64 * (i + 1));
+        let pair = admitted_pair(&first, &second);
+        if !pair.ok {
+            return false;
+        }
+        put_point(&mut rs, 20 * (i - lo), pair.first);
+        put_point(&mut rs, 20 * (i + 1 - lo), pair.second);
+        i += 2;
+    }
+    if i < hi {
+        let last = bytes32_at(&signatures, 64 * i);
+        match admitted(&last) {
+            Some(p) => {
+                put_point(&mut rs, 20 * (i - lo), p);
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// z, zero-extended from 16 bytes at zs[16 j].
+fn short_scalar(zs: &[u8], j: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        out[i] = zs[16 * j + i];
+        i += 1;
+    }
+    out
+}
+
+fn straus_batch(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+    rs: &mut [u64],
+    tables: &mut [u64],
+    nafs: &mut [i8],
+) -> Option<Point> {
+    let admitted_all = admit_nonces(lo, hi, &signatures, &mut rs);
+    if !admitted_all {
+        return None;
+    }
+    let n = hi - lo;
+    let mut j: usize = 0;
+    while j < n
+        decreases n - j
+    {
+        store_odd_multiples(&mut tables, 2 * j, get_point(&rs, 20 * j));
+        let z = short_scalar(&zs, j);
+        store_naf(&mut nafs, 2 * j, &z, 5);
+        store_odd_multiples(
+            &mut tables,
+            2 * j + 1,
+            stored_affine(&keys, lo + j, &xs, lo + j - offset),
+        );
+        let ca = bytes32_at(&cas, 32 * j);
+        store_naf(&mut nafs, 2 * j + 1, &ca, 5);
+        j += 1;
+    }
+    let b_naf = wnaf(&b, 8);
+    Some(straus_sum(2 * n, &tables, &nafs, &b_naf))
+}
+
+fn straus_small(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+) -> Option<Point> {
+    let mut rs = [0u64; 160];
+    let mut tables = [0u64; 2560];
+    let mut nafs = [0i8; 4096];
+    straus_batch(
+        lo,
+        hi,
+        &keys,
+        &xs,
+        offset,
+        &signatures,
+        &zs,
+        &cas,
+        &b,
+        &mut rs,
+        &mut tables,
+        &mut nafs,
+    )
+}
+
+fn straus_large(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+) -> Option<Point> {
+    let mut rs = [0u64; 1280];
+    let mut tables = [0u64; 20480];
+    let mut nafs = [0i8; 32768];
+    straus_batch(
+        lo,
+        hi,
+        &keys,
+        &xs,
+        offset,
+        &signatures,
+        &zs,
+        &cas,
+        &b,
+        &mut rs,
+        &mut tables,
+        &mut nafs,
+    )
+}
+
+fn pippenger_batch(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+) -> Option<Point> {
+    let mut rs = [0u64; 20480];
+    let admitted_all = admit_nonces(lo, hi, &signatures, &mut rs);
+    if !admitted_all {
+        return None;
+    }
+    let n = hi - lo;
+    let m = 2 * n + 1;
+    let mut niels = [0u64; 30735];
+    let mut scalars = [0u64; 8196];
+    let mut j: usize = 0;
+    while j < n
+        decreases n - j
+    {
+        put_affine(&mut niels, 2 * j, affine_niels(get_point(&rs, 20 * j)));
+        scalars[8 * j] = load64(&zs, 16 * j);
+        scalars[8 * j + 1] = load64(&zs, 16 * j + 8);
+        put_affine(
+            &mut niels,
+            2 * j + 1,
+            affine_niels(stored_affine(&keys, lo + j, &xs, lo + j - offset)),
+        );
+        let ca = scalar_words(&cas, 32 * j);
+        scalars[8 * j + 4] = ca[0];
+        scalars[8 * j + 5] = ca[1];
+        scalars[8 * j + 6] = ca[2];
+        scalars[8 * j + 7] = ca[3];
+        j += 1;
+    }
+    put_affine(&mut niels, 2 * n, affine_niels(base_point()));
+    let bw = scalar_words(&b, 0);
+    scalars[8 * n] = bw[0];
+    scalars[8 * n + 1] = bw[1];
+    scalars[8 * n + 2] = bw[2];
+    scalars[8 * n + 3] = bw[3];
+    let mut buckets = [0u64; 2560];
+    let mut filled = [0u8; 128];
+    let mut carries = [0u8; 2049];
+    let mut sums = [0u64; 1120];
+    let sum = pippenger_sum(
+        m,
+        &niels,
+        &scalars,
+        pippenger_window(m),
+        &mut buckets,
+        &mut filled,
+        &mut carries,
+        &mut sums,
+    );
+    Some(sum)
+}
+
+pub fn batch_start() -> [u64; 20] {
+    let mut words = [0u64; 20];
+    put_point(&mut words, 0, identity());
+    words
+}
+
+pub fn batch_accumulate(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+    accumulator: &mut [u64; 20],
+) -> bool {
+    if lo >= hi || offset > lo || hi - lo > PIPPENGER_LARGE {
+        return false;
+    }
+    let n = hi - lo;
+    if signatures.len() / 64 < hi || keys.len() / 32 < hi || xs.len() / 32 < hi - offset {
+        return false;
+    }
+    if zs.len() / 16 < n || cas.len() / 32 < n {
+        return false;
+    }
+    let sum = if n <= STRAUS_SMALL {
+        straus_small(lo, hi, &keys, &xs, offset, &signatures, &zs, &cas, &b)
+    } else if n <= STRAUS_LARGE {
+        straus_large(lo, hi, &keys, &xs, offset, &signatures, &zs, &cas, &b)
+    } else {
+        pippenger_batch(lo, hi, &keys, &xs, offset, &signatures, &zs, &cas, &b)
+    };
+    match sum {
+        Some(p) => {
+            let acc = get_point(&accumulator, 0);
+            put_point(&mut accumulator, 0, add(acc, p));
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn batch_is_identity(accumulator: &[u64; 20]) -> bool {
+    is_identity(projective(get_point(&accumulator, 0)))
+}
+
+pub fn admit_point(keys: &[u8], index: usize, xs: &mut [u8], slot: usize) -> bool {
+    if keys.len() / 32 <= index || xs.len() / 32 <= slot {
+        return false;
+    }
+    let key = bytes32_at(&keys, 32 * index);
+    match admitted(&key) {
+        Some(p) => {
+            let x = fe_to_bytes(p.x);
+            let mut i: usize = 0;
+            while i < 32
+                decreases 32 - i
+            {
+                xs[32 * slot + i] = x[i];
+                i += 1;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn point_matches_key(keys: &[u8], index: usize, xs: &[u8], slot: usize) -> bool {
+    if keys.len() / 32 <= index || xs.len() / 32 <= slot {
+        return false;
+    }
+    let x = fe_at(&xs, 32 * slot);
+    let stored = bytes32_at(&xs, 32 * slot);
+    if fe_to_bytes(x) != stored {
+        return false;
+    }
+    let y = fe_at(&keys, 32 * index);
+    let xx = fe_sq(x);
+    let yy = fe_sq(y);
+    // -x^2 + y^2 = 1 + d x^2 y^2
+    if !fe_eq(fe_sub(yy, xx), fe_add(ONE, fe_mul(D, fe_mul(xx, yy)))) {
+        return false;
+    }
+    let mut encoded = fe_to_bytes(y);
+    encoded[31] |= (fe_parity(x) as u8) << 7;
+    let key = bytes32_at(&keys, 32 * index);
+    encoded == key
+}
+
+pub fn equation_with_point(
+    keys: &[u8],
+    index: usize,
+    xs: &[u8],
+    slot: usize,
+    r: &[u8; 32],
+    s: &[u8; 32],
+    k: &[u8; 32],
+) -> bool {
+    if keys.len() / 32 <= index || xs.len() / 32 <= slot {
+        return false;
+    }
+    let signer = stored_affine(&keys, index, &xs, slot);
+    compress(double_scalar_base(&k, negate(signer), &s)) == r
+}
+
+pub fn is_canonical_scalar(scalar: &[u8; 32]) -> bool {
+    below_order(&scalar)
+}
+
+// A deterministic canonical scalar for tests.
+fn test_scalar(seed: usize) -> [u8; 32] {
+    let mut wide = [0u8; 64];
+    let mut j: usize = 0;
+    while j < 64
+        decreases 64 - j
+    {
+        wide[j] = ((seed * 131 + j * 29 + 7) % 256) as u8;
+        j += 1;
+    }
+    reduce_scalar(&wide)
+}
+
+// Two signature-shaped entries whose batch equation holds (generated with
+// Python): keys A_i = [a_i]B with their x coordinates, nonces R_i = [r_i]B,
+// weights z_i, coefficients c_i and b = -(sum of z_i r_i + c_i a_i) mod L,
+// each as little-endian words.
+const FIXTURE_KEYS: [u64; 8] = [
+    10880869352976989940,
+    8981794455753169909,
+    12677290740542603338,
+    9433431721339029205,
+    1377395527913468455,
+    1778250441580764482,
+    9789781549902856562,
+    11826030577387445582,
+];
+const FIXTURE_XS: [u64; 8] = [
+    17780787646208235643,
+    15586171255259901208,
+    9769414754619326404,
+    5962385543924492646,
+    7491872392422124123,
+    14260642543268248442,
+    9850988641356811399,
+    8142141577378133278,
+];
+const FIXTURE_NONCES: [u64; 8] = [
+    6792764387245535149,
+    2492967735988287793,
+    13047693295017389063,
+    7902798494694690168,
+    6254551922786327760,
+    3792366911742909863,
+    785541286984107298,
+    13506072751748412641,
+];
+const FIXTURE_WEIGHTS: [u64; 4] = [
+    5700641719595314590,
+    8282935725843677112,
+    11942067140371829059,
+    13455407063057069315,
+];
+const FIXTURE_COEFFICIENTS: [u64; 8] = [
+    15796364520636141266,
+    11601610725169225908,
+    8151862915162823026,
+    20397876094848944,
+    18103438494925158106,
+    4496697543798815200,
+    7477598791173219752,
+    602854910031351903,
+];
+const FIXTURE_BASE_COEFFICIENT: [u64; 4] = [
+    12589161781703632126,
+    13457419482320575136,
+    7334499921314386207,
+    1150834731873210208,
+];
+
+// Little-endian bytes of words[from..to] at out[at..].
+fn put_words(out: &mut [u8], at: usize, words: &[u64], from: usize, to: usize) {
+    let mut i = from;
+    while i < to
+        decreases to - i
+    {
+        let mut j: usize = 0;
+        while j < 8
+            decreases 8 - j
+        {
+            out[at + 8 * (i - from) + j] = (words[i] >> ((8 * j) as u32)) as% u8;
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn paired_admission_matches_single_admission() {
+    let one = test_scalar(1);
+    let two = test_scalar(2);
+    let base = basepoint_bytes(&one);
+    let other = basepoint_bytes(&two);
+    // CCTV ed25519vectors #7 key: on the curve with a torsion component.
+    let mixed: [u8; 32] = [
+        16,
+        235,
+        124,
+        58,
+        207,
+        178,
+        190,
+        211,
+        224,
+        214,
+        171,
+        137,
+        191,
+        90,
+        61,
+        106,
+        253,
+        221,
+        17,
+        118,
+        206,
+        72,
+        18,
+        227,
+        141,
+        159,
+        212,
+        133,
+        5,
+        143,
+        219,
+        31,
+    ];
+    let mut identity_encoding = [0u8; 32];
+    identity_encoding[0] = 1;
+    let mut too_large = [255u8; 32];
+    too_large[0] = 238;
+    too_large[31] = 127;
+    let single_base = admitted(&base);
+    let single_other = admitted(&other);
+    let single_mixed = admitted(&mixed);
+    let valid = admitted_pair(&base, &other);
+    let a = match single_base {
+        Some(p) => p,
+        None => identity(),
+    };
+    let b = match single_other {
+        Some(p) => p,
+        None => identity(),
+    };
+    let first_same = same(valid.first, a);
+    let second_same = same(valid.second, b);
+    assert single_base != None && single_other != None && single_mixed == None;
+    assert valid.ok && first_same && second_same;
+    let with_mixed = admitted_pair(&other, &mixed);
+    let with_identity = admitted_pair(&identity_encoding, &base);
+    let with_large = admitted_pair(&base, &too_large);
+    assert !with_mixed.ok && !with_identity.ok && !with_large.ok;
+}
+
+#[test]
+fn batch_equation_with_paired_nonces() {
+    let fixture_keys = FIXTURE_KEYS;
+    let fixture_xs = FIXTURE_XS;
+    let fixture_nonces = FIXTURE_NONCES;
+    let fixture_weights = FIXTURE_WEIGHTS;
+    let fixture_coefficients = FIXTURE_COEFFICIENTS;
+    let fixture_base_coefficient = FIXTURE_BASE_COEFFICIENT;
+    let mut keys = [0u8; 64];
+    let mut xs = [0u8; 64];
+    let mut signatures = [0u8; 128];
+    let mut zs = [0u8; 32];
+    let mut cas = [0u8; 64];
+    let mut b = [0u8; 32];
+    put_words(&mut keys, 0, &fixture_keys, 0, 8);
+    put_words(&mut xs, 0, &fixture_xs, 0, 8);
+    put_words(&mut signatures, 0, &fixture_nonces, 0, 4);
+    put_words(&mut signatures, 64, &fixture_nonces, 4, 8);
+    put_words(&mut zs, 0, &fixture_weights, 0, 4);
+    put_words(&mut cas, 0, &fixture_coefficients, 0, 8);
+    put_words(&mut b, 0, &fixture_base_coefficient, 0, 4);
+    let mut accumulator = batch_start();
+    let accepted = batch_accumulate(
+        0,
+        2,
+        &keys,
+        &xs,
+        0,
+        &signatures,
+        &zs,
+        &cas,
+        &b,
+        &mut accumulator,
+    );
+    let holds = batch_is_identity(&accumulator);
+    assert accepted && holds;
+    // A small-order R is refused and leaves the accumulator alone.
+    let mut i: usize = 64;
+    while i < 96
+        decreases 96 - i
+    {
+        signatures[i] = 0;
+        i += 1;
+    }
+    let mut refused = batch_start();
+    let small = batch_accumulate(0, 2, &keys, &xs, 0, &signatures, &zs, &cas, &b, &mut refused);
+    let untouched = batch_is_identity(&refused);
+    assert !small && untouched;
+}
+
+#[test]
+fn batch_equation_accumulates_across_calls() {
+    let fixture_keys = FIXTURE_KEYS;
+    let fixture_xs = FIXTURE_XS;
+    let fixture_nonces = FIXTURE_NONCES;
+    let fixture_weights = FIXTURE_WEIGHTS;
+    let fixture_coefficients = FIXTURE_COEFFICIENTS;
+    let fixture_base_coefficient = FIXTURE_BASE_COEFFICIENT;
+    let mut keys = [0u8; 64];
+    let mut xs = [0u8; 32];
+    let mut tail_xs = [0u8; 32];
+    let mut signatures = [0u8; 128];
+    let mut zs = [0u8; 16];
+    let mut tail_zs = [0u8; 16];
+    let mut cas = [0u8; 32];
+    let mut tail_cas = [0u8; 32];
+    let mut b = [0u8; 32];
+    put_words(&mut keys, 0, &fixture_keys, 0, 8);
+    put_words(&mut xs, 0, &fixture_xs, 0, 4);
+    put_words(&mut tail_xs, 0, &fixture_xs, 4, 8);
+    put_words(&mut signatures, 0, &fixture_nonces, 0, 4);
+    put_words(&mut signatures, 64, &fixture_nonces, 4, 8);
+    put_words(&mut zs, 0, &fixture_weights, 0, 2);
+    put_words(&mut tail_zs, 0, &fixture_weights, 2, 4);
+    put_words(&mut cas, 0, &fixture_coefficients, 0, 4);
+    put_words(&mut tail_cas, 0, &fixture_coefficients, 4, 8);
+    put_words(&mut b, 0, &fixture_base_coefficient, 0, 4);
+    // Entry 1 alone: its x at offset 1 and its weights relative to lo.
+    let zero = [0u8; 32];
+    let mut accumulator = batch_start();
+    let head = batch_accumulate(0, 1, &keys, &xs, 0, &signatures, &zs, &cas, &b, &mut accumulator);
+    let half_done = batch_is_identity(&accumulator);
+    let tail = batch_accumulate(
+        1,
+        2,
+        &keys,
+        &tail_xs,
+        1,
+        &signatures,
+        &tail_zs,
+        &tail_cas,
+        &zero,
+        &mut accumulator,
+    );
+    let holds = batch_is_identity(&accumulator);
+    let matches = point_matches_key(&keys, 1, &tail_xs, 0);
+    let swapped = point_matches_key(&keys, 1, &xs, 0);
+    assert head && !half_done && tail && holds && matches && !swapped;
+}
+
+#[test]
+fn stored_points_and_the_single_equation() {
+    let mut keys = [0u8; 32];
+    let mut xs = [0u8; 32];
+    let a = test_scalar(9);
+    let key = basepoint_bytes(&a);
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        keys[i] = key[i];
+        i += 1;
+    }
+    let admitted_key = admit_point(&keys, 0, &mut xs, 0);
+    let matches = point_matches_key(&keys, 0, &xs, 0);
+    keys[0] ^= 1;
+    let mismatched = point_matches_key(&keys, 0, &xs, 0);
+    keys[0] ^= 1;
+    let order = ORDER;
+    let order_canonical = is_canonical_scalar(&order);
+    let a_canonical = is_canonical_scalar(&a);
+    assert admitted_key && matches && !mismatched && !order_canonical && a_canonical;
+    // [s]B - [k]A = R for A = [a]B, R = [r]B and s = r + k a.
+    let k = test_scalar(77);
+    let nonce = test_scalar(78);
+    let s = scalar_mul_add(&k, &a, &nonce);
+    let encoded = basepoint_bytes(&nonce);
+    let holds = equation_with_point(&keys, 0, &xs, 0, &encoded, &s, &k);
+    let fails = equation_with_point(&keys, 0, &xs, 0, &encoded, &s, &nonce);
+    assert holds && !fails;
+}
+
+// The bucket method with three-bit windows against the fixed-base product of
+// the combined scalar, with scalars near the group order so that the signed
+// digits carry into the top window.
+#[test]
+fn bucket_sum_matches_combined_scalar() {
+    let mut niels = [0u64; 45];
+    let mut scalars = [0u64; 12];
+    let zero = [0u8; 32];
+    let mut combined = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let k = test_scalar(40 + i);
+        let encoded = basepoint_bytes(&k);
+        let point = match decode(&encoded, true) {
+            Some(p) => p,
+            None => identity(),
+        };
+        put_affine(&mut niels, i, affine_niels(point));
+        let mut scalar = ORDER;
+        scalar[0] -= (1 + 2 * i) as u8;
+        scalar[16] = (17 * i) as u8;
+        let words = scalar_words(&scalar, 0);
+        scalars[4 * i] = words[0];
+        scalars[4 * i + 1] = words[1];
+        scalars[4 * i + 2] = words[2];
+        scalars[4 * i + 3] = words[3];
+        combined = scalar_mul_add(&scalar, &k, &combined);
+        i += 1;
+    }
+    let mut buckets = [0u64; 80];
+    let mut filled = [0u8; 4];
+    let mut carries = [0u8; 3];
+    let mut sums = [0u64; 1700];
+    let sum = pippenger_sum(
+        3,
+        &niels,
+        &scalars,
+        3,
+        &mut buckets,
+        &mut filled,
+        &mut carries,
+        &mut sums,
+    );
+    let expected = basepoint_bytes(&combined);
+    let got = compress(projective(sum));
+    assert got == expected && zero != expected;
+}
+
 #[test]
 fn field_boundaries() {
     let p: Fe = [
@@ -1446,6 +2637,15 @@ const D: [u64; 5] = [
     2033849074728123,
     1442794654840575,
 ];
+// 1/d, for the T coordinate of a point given as (y + x, y - x, 2dxy).
+const D_INV: [u64; 5] = [
+    266592072628291,
+    853561038980284,
+    1943101592401754,
+    2007251003935334,
+    1135829554646364,
+];
+const TWO: Fe = [2, 0, 0, 0, 0];
 const D2: [u64; 5] = [
     1859910466990425,
     932731440258426,

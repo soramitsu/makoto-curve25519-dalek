@@ -27,3 +27,54 @@ pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32];
 /// RFC 7748 Montgomery u-coordinate multiplication with scalar clamping.
 /// Accepts all 32-byte encodings, ignores u's high bit and reduces modulo p.
 pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32];
+
+/// The identity as twenty words of extended coordinates, the starting value
+/// of a batch accumulator.
+pub fn batch_start() -> [u64; 20];
+
+/// Add to the accumulator the sum over signatures lo..hi of [z]R + [ca]A,
+/// plus [b]B, for at most 1024 signatures. R is the first half of the 64-byte
+/// signature at signatures[64 i]. A is the key at keys[32 i], admitted by
+/// admit_point with its x coordinate at xs[32 (i - offset)]. z is the
+/// 16-byte little-endian weight at zs[16 (i - lo)] and ca the 32-byte scalar
+/// at cas[32 (i - lo)]. Returns false, leaving the accumulator unchanged,
+/// unless every R canonically encodes a nonidentity point of prime order.
+/// Variable time: for public inputs only.
+pub fn batch_accumulate(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+    accumulator: &mut [u64; 20],
+) -> bool;
+
+/// True when the accumulator holds the identity.
+pub fn batch_is_identity(accumulator: &[u64; 20]) -> bool;
+
+/// Admit the key at keys[32 index] as is_prime_order_key does and store the
+/// canonical encoding of its x coordinate at xs[32 slot].
+pub fn admit_point(keys: &[u8], index: usize, xs: &mut [u8], slot: usize) -> bool;
+
+/// True when xs[32 slot] canonically encodes an x for which (x, y) is on the
+/// curve and encodes to the key at keys[32 index].
+pub fn point_matches_key(keys: &[u8], index: usize, xs: &[u8], slot: usize) -> bool;
+
+/// The single-signature equation against the key at keys[32 index] stored by
+/// admit_point at xs[32 slot]: the canonical encoding of [s]B - [k]A equals r.
+pub fn equation_with_point(
+    keys: &[u8],
+    index: usize,
+    xs: &[u8],
+    slot: usize,
+    r: &[u8; 32],
+    s: &[u8; 32],
+    k: &[u8; 32],
+) -> bool;
+
+/// True for a scalar below the group order.
+pub fn is_canonical_scalar(scalar: &[u8; 32]) -> bool;

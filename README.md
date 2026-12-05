@@ -32,6 +32,19 @@ This [Apache-2.0](LICENSE) Kamotsu library implements Edwards25519 point and sca
   compressed [S]B − [k]A with the R bytes. Against a prime-order A that point
   lies in the prime-order subgroup, so R is never decoded.
 
+- Batch verification support, for public inputs only and variable time:
+  `admit_point` admits a key by the same rule as `is_prime_order_key` and
+  stores the canonical encoding of its x coordinate, so later batches
+  rebuild the point without a square root; `point_matches_key` re-checks a
+  stored x against its key. `batch_accumulate` adds
+  `[b]B + sum [z_i]R_i + sum [z_i k_i]A_i` for up to 1024 entries to an
+  accumulator. It admits every nonce point R_i by the same prime-order rule,
+  two points at a time with their exponentiation chains interleaved, and
+  fails the call if one is refused. It uses Straus with width-5 NAFs up to 64
+  points and signed-digit Pippenger buckets above that; `batch_is_identity`
+  tests the sum without a cofactor, as ed25519-dalek's `verify_batch` does.
+  `equation_with_point` is the single equation against a stored key.
+
 For plain Ed25519, compute the **full 64-byte SHA-512 digest** of the original
 32-byte R, original 32-byte key and message concatenated in that order.
 Never accept a caller-supplied digest in place of hashing the signed message.
@@ -85,5 +98,3 @@ deterministic inputs. Supply `--kamotsu PATH` for a local toolchain and
 - TODO: Prove arithmetic bounds and group identities, and obtain independent
   review, including a timing review of the generated signing code, before
   production use.
-- TODO: Batch verification of many signatures sharing the joint
-  multi-scalar multiplication.
