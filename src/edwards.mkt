@@ -343,10 +343,232 @@ fn pow22501(a: Fe) -> FePair {
     FePair { first: t19, second: t3 }
 }
 
-// a^(p - 2) = a^(2^255 - 21); zero maps to zero.
+// Inversion by Bernstein and Yang's divsteps, as libsecp256k1's modinv64
+// computes it: ten rounds of 59 divsteps on signed 62-bit limbs, a fixed count
+// that suffices for inputs below 2^256. Every step selects with masks; no
+// branch, index or iteration count depends on the input. Zero maps to zero.
+const M62: u64 = 0x3fffffffffffffff;
+const P62: [u64; 5] = [
+    4611686018427387885,
+    4611686018427387903,
+    4611686018427387903,
+    4611686018427387903,
+    127,
+];
+// p^-1 modulo 2^62.
+const P_INV62: u64 = 4126245384908715493;
+
+// The transition matrix of 59 divsteps, scaled by 2^62, and the next zeta;
+// all as two's-complement words.
+#[derive(Copy)]
+struct Steps {
+    u: u64,
+    v: u64,
+    q: u64,
+    r: u64,
+    zeta: u64,
+}
+
+// All ones when the two's-complement word is negative, else zero.
+fn sign_mask(x: u64) -> u64 {
+    ((x as% i64) >> 63) as% u64
+}
+
+// libsecp256k1's secp256k1_modinv64_divsteps_59, with zeta = -(delta + 1/2).
+fn divsteps_59(zeta_in: u64, f0: u64, g0: u64) -> Steps {
+    let mut u: u64 = 8;
+    let mut v: u64 = 0;
+    let mut q: u64 = 0;
+    let mut r: u64 = 8;
+    let mut f = f0;
+    let mut g = g0;
+    let mut zeta = zeta_in;
+    let mut i: usize = 3;
+    while i < 62
+        decreases 62 - i
+    {
+        let c1 = sign_mask(zeta);
+        let c2 = 0u64 -% (g & 1);
+        let x = (f ^ c1) -% c1;
+        let y = (u ^ c1) -% c1;
+        let z = (v ^ c1) -% c1;
+        g = g +% (x & c2);
+        q = q +% (y & c2);
+        r = r +% (z & c2);
+        let both = c1 & c2;
+        zeta = (zeta ^ both) -% 1;
+        f = f +% (g & both);
+        u = u +% (q & both);
+        v = v +% (r & both);
+        g = g >> 1;
+        u = u <<% 1;
+        v = v <<% 1;
+        i += 1;
+    }
+    Steps { u: u, v: v, q: q, r: r, zeta: zeta }
+}
+
+// acc + a*b for two's-complement words and a two's-complement double word.
+fn signed_mac(acc: DoubleWord, a: u64, b: u64) -> DoubleWord {
+    let p = multiply_add(a, b, acc.low, 0);
+    DoubleWord { low: p.low, high: p.high +% acc.high -% (sign_mask(a) & b) -% (sign_mask(b) & a) }
+}
+
+fn shift62(w: DoubleWord) -> DoubleWord {
+    DoubleWord { low: (w.low >> 62) | (w.high <<% 2), high: ((w.high as% i64) >> 62) as% u64 }
+}
+
+// [f, g] = t [f, g] / 2^62 (secp256k1_modinv64_update_fg_62).
+fn update_fg(f: [u64; 5], g: [u64; 5], t: Steps) -> FePair {
+    let zero = DoubleWord { low: 0, high: 0 };
+    let mut cf = shift62(signed_mac(signed_mac(zero, t.u, f[0]), t.v, g[0]));
+    let mut cg = shift62(signed_mac(signed_mac(zero, t.q, f[0]), t.r, g[0]));
+    let mut nf = [0u64; 5];
+    let mut ng = [0u64; 5];
+    let mut i: usize = 1;
+    while i < 5
+        decreases 5 - i
+    {
+        cf = signed_mac(signed_mac(cf, t.u, f[i]), t.v, g[i]);
+        cg = signed_mac(signed_mac(cg, t.q, f[i]), t.r, g[i]);
+        nf[i - 1] = cf.low & M62;
+        ng[i - 1] = cg.low & M62;
+        cf = shift62(cf);
+        cg = shift62(cg);
+        i += 1;
+    }
+    nf[4] = cf.low;
+    ng[4] = cg.low;
+    FePair { first: nf, second: ng }
+}
+
+// [d, e] = (t [d, e] + p [md, me]) / 2^62, with md and me chosen so that the
+// division is exact (secp256k1_modinv64_update_de_62).
+fn update_de(d: [u64; 5], e: [u64; 5], t: Steps) -> FePair {
+    let p = P62;
+    let sd = sign_mask(d[4]);
+    let se = sign_mask(e[4]);
+    let mut md = (t.u & sd) +% (t.v & se);
+    let mut me = (t.q & sd) +% (t.r & se);
+    let zero = DoubleWord { low: 0, high: 0 };
+    let mut cd = signed_mac(signed_mac(zero, t.u, d[0]), t.v, e[0]);
+    let mut ce = signed_mac(signed_mac(zero, t.q, d[0]), t.r, e[0]);
+    md = md -% ((P_INV62 *% cd.low +% md) & M62);
+    me = me -% ((P_INV62 *% ce.low +% me) & M62);
+    cd = shift62(signed_mac(cd, p[0], md));
+    ce = shift62(signed_mac(ce, p[0], me));
+    let mut nd = [0u64; 5];
+    let mut ne = [0u64; 5];
+    let mut i: usize = 1;
+    while i < 5
+        decreases 5 - i
+    {
+        cd = signed_mac(signed_mac(signed_mac(cd, t.u, d[i]), t.v, e[i]), p[i], md);
+        ce = signed_mac(signed_mac(signed_mac(ce, t.q, d[i]), t.r, e[i]), p[i], me);
+        nd[i - 1] = cd.low & M62;
+        ne[i - 1] = ce.low & M62;
+        cd = shift62(cd);
+        ce = shift62(ce);
+        i += 1;
+    }
+    nd[4] = cd.low;
+    ne[4] = ce.low;
+    FePair { first: nd, second: ne }
+}
+
+// Carry signed 62-bit limbs upward (arithmetic shifts).
+fn carry62(r: [u64; 5]) -> [u64; 5] {
+    let mut out = r;
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        out[i + 1] = out[i + 1] +% (((out[i] as% i64) >> 62) as% u64);
+        out[i] = out[i] & M62;
+        i += 1;
+    }
+    out
+}
+
+fn add_p_if_negative(r: [u64; 5]) -> [u64; 5] {
+    let p = P62;
+    let mask = sign_mask(r[4]);
+    [
+        r[0] +% (p[0] & mask),
+        r[1] +% (p[1] & mask),
+        r[2] +% (p[2] & mask),
+        r[3] +% (p[3] & mask),
+        r[4] +% (p[4] & mask),
+    ]
+}
+
+// d in (-2p, p), negated when sign is negative, into [0, p)
+// (secp256k1_modinv64_normalize_62).
+fn normalize62(d: [u64; 5], sign: u64) -> [u64; 5] {
+    let r = add_p_if_negative(d);
+    let negate = sign_mask(sign);
+    let flipped = [
+        (r[0] ^ negate) -% negate,
+        (r[1] ^ negate) -% negate,
+        (r[2] ^ negate) -% negate,
+        (r[3] ^ negate) -% negate,
+        (r[4] ^ negate) -% negate,
+    ];
+    carry62(add_p_if_negative(carry62(flipped)))
+}
+
+fn signed62_from_fe(a: Fe) -> [u64; 5] {
+    let c = fe_canonical(a);
+    let w0 = c[0] | (c[1] <<% 51);
+    let w1 = (c[1] >> 13) | (c[2] <<% 38);
+    let w2 = (c[2] >> 26) | (c[3] <<% 25);
+    let w3 = (c[3] >> 39) | (c[4] <<% 12);
+    [
+        w0 & M62,
+        ((w0 >> 62) | (w1 <<% 2)) & M62,
+        ((w1 >> 60) | (w2 <<% 4)) & M62,
+        ((w2 >> 58) | (w3 <<% 6)) & M62,
+        w3 >> 56,
+    ]
+}
+
+// Limbs of a value in [0, p).
+fn fe_from_signed62(r: [u64; 5]) -> Fe {
+    let w0 = r[0] | (r[1] <<% 62);
+    let w1 = (r[1] >> 2) | (r[2] <<% 60);
+    let w2 = (r[2] >> 4) | (r[3] <<% 58);
+    let w3 = (r[3] >> 6) | (r[4] <<% 56);
+    [
+        w0 & MASK,
+        ((w0 >> 51) | (w1 <<% 13)) & MASK,
+        ((w1 >> 38) | (w2 <<% 26)) & MASK,
+        ((w2 >> 25) | (w3 <<% 39)) & MASK,
+        (w3 >> 12) & MASK,
+    ]
+}
+
 fn invert(a: Fe) -> Fe {
-    let t = pow22501(a);
-    fe_mul(square_n(t.first, 5), t.second)
+    let mut d = [0u64; 5];
+    let mut e = [1u64, 0, 0, 0, 0];
+    let mut f = P62;
+    let mut g = signed62_from_fe(a);
+    let mut zeta: u64 = 0u64 -% 1;
+    let mut i: usize = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        let t = divsteps_59(zeta, f[0], g[0]);
+        zeta = t.zeta;
+        let de = update_de(d, e, t);
+        let fg = update_fg(f, g, t);
+        d = de.first;
+        e = de.second;
+        f = fg.first;
+        g = fg.second;
+        i += 1;
+    }
+    // f is now +1 or -1 (or p when the input is zero), and d is f times the inverse.
+    fe_from_signed62(normalize62(d, f[4]))
 }
 
 // a^((p - 5)/8) = a^(2^252 - 3).
@@ -447,15 +669,6 @@ fn add_niels(p: Point, q: Niels) -> Completed {
     Completed { x: fe_sub(pp, mm), y: fe_add(pp, mm), z: fe_add(zz2, tt), t: fe_sub(zz2, tt) }
 }
 
-fn sub_niels(p: Point, q: Niels) -> Completed {
-    let pm = fe_mul(fe_add(p.y, p.x), q.minus);
-    let mp = fe_mul(fe_sub(p.y, p.x), q.plus);
-    let tt = fe_mul(p.t, q.t2d);
-    let zz = fe_mul(p.z, q.z);
-    let zz2 = fe_add(zz, zz);
-    Completed { x: fe_sub(pm, mp), y: fe_add(pm, mp), z: fe_sub(zz2, tt), t: fe_add(zz2, tt) }
-}
-
 fn add_affine(p: Point, q: Affine) -> Completed {
     let pp = fe_mul(fe_add(p.y, p.x), q.plus);
     let mm = fe_mul(fe_sub(p.y, p.x), q.minus);
@@ -464,21 +677,1755 @@ fn add_affine(p: Point, q: Affine) -> Completed {
     Completed { x: fe_sub(pp, mm), y: fe_add(pp, mm), z: fe_add(z2, txy), t: fe_sub(z2, txy) }
 }
 
-fn sub_affine(p: Point, q: Affine) -> Completed {
-    let pm = fe_mul(fe_add(p.y, p.x), q.minus);
-    let mp = fe_mul(fe_sub(p.y, p.x), q.plus);
-    let txy = fe_mul(p.t, q.xy2d);
-    let z2 = fe_add(p.z, p.z);
-    Completed { x: fe_sub(pm, mp), y: fe_add(pm, mp), z: fe_sub(z2, txy), t: fe_add(z2, txy) }
-}
-
 fn add(p: Point, q: Point) -> Point {
-    to_extended(add_niels(p, to_niels(q)))
+    niels_extended(p, to_niels(q))
 }
 
 fn negate(p: Point) -> Point {
     Point { x: fe_neg(p.x), y: p.y, z: p.z, t: fe_neg(p.t) }
 }
+
+fn neg_niels(n: Niels) -> Niels {
+    Niels { plus: n.minus, minus: n.plus, z: n.z, t2d: fe_neg(n.t2d) }
+}
+
+fn neg_affine(a: Affine) -> Affine {
+    Affine { plus: a.minus, minus: a.plus, xy2d: fe_neg(a.xy2d) }
+}
+
+// BEGIN fused point steps (generated by conformance/gen_fused.py)
+
+// to_projective(double(p)), with the field products inline.
+fn double_projective(p: Projective) -> Projective {
+    let px = p.x;
+    let py = p.y;
+    let pz = p.z;
+    let xx_d0 = px[0] *% 2;
+    let xx_d1 = px[1] *% 2;
+    let xx_d2 = px[2] *% 2;
+    let xx_d3 = px[3] *% 2;
+    let xx_m3 = px[3] *% 19;
+    let xx_m4 = px[4] *% 19;
+    let xx_c0 = mac(mac(multiply_add(px[0], px[0], 0, 0), xx_d1, xx_m4), xx_d2, xx_m3);
+    let xx_c1 = mac(mac(multiply_add(xx_d0, px[1], 0, 0), px[3], xx_m3), xx_d2, xx_m4);
+    let xx_c2 = mac(mac(multiply_add(xx_d0, px[2], 0, 0), px[1], px[1]), xx_d3, xx_m4);
+    let xx_c3 = mac(mac(multiply_add(xx_d0, px[3], 0, 0), xx_d1, px[2]), px[4], xx_m4);
+    let xx_c4 = mac(mac(multiply_add(xx_d0, px[4], 0, 0), xx_d1, px[3]), px[2], px[2]);
+    let xx = carry_columns(xx_c0, xx_c1, xx_c2, xx_c3, xx_c4);
+    let yy_d0 = py[0] *% 2;
+    let yy_d1 = py[1] *% 2;
+    let yy_d2 = py[2] *% 2;
+    let yy_d3 = py[3] *% 2;
+    let yy_m3 = py[3] *% 19;
+    let yy_m4 = py[4] *% 19;
+    let yy_c0 = mac(mac(multiply_add(py[0], py[0], 0, 0), yy_d1, yy_m4), yy_d2, yy_m3);
+    let yy_c1 = mac(mac(multiply_add(yy_d0, py[1], 0, 0), py[3], yy_m3), yy_d2, yy_m4);
+    let yy_c2 = mac(mac(multiply_add(yy_d0, py[2], 0, 0), py[1], py[1]), yy_d3, yy_m4);
+    let yy_c3 = mac(mac(multiply_add(yy_d0, py[3], 0, 0), yy_d1, py[2]), py[4], yy_m4);
+    let yy_c4 = mac(mac(multiply_add(yy_d0, py[4], 0, 0), yy_d1, py[3]), py[2], py[2]);
+    let yy = carry_columns(yy_c0, yy_c1, yy_c2, yy_c3, yy_c4);
+    let zz_d0 = pz[0] *% 2;
+    let zz_d1 = pz[1] *% 2;
+    let zz_d2 = pz[2] *% 2;
+    let zz_d3 = pz[3] *% 2;
+    let zz_m3 = pz[3] *% 19;
+    let zz_m4 = pz[4] *% 19;
+    let zz_c0 = mac(mac(multiply_add(pz[0], pz[0], 0, 0), zz_d1, zz_m4), zz_d2, zz_m3);
+    let zz_c1 = mac(mac(multiply_add(zz_d0, pz[1], 0, 0), pz[3], zz_m3), zz_d2, zz_m4);
+    let zz_c2 = mac(mac(multiply_add(zz_d0, pz[2], 0, 0), pz[1], pz[1]), zz_d3, zz_m4);
+    let zz_c3 = mac(mac(multiply_add(zz_d0, pz[3], 0, 0), zz_d1, pz[2]), pz[4], zz_m4);
+    let zz_c4 = mac(mac(multiply_add(zz_d0, pz[4], 0, 0), zz_d1, pz[3]), pz[2], pz[2]);
+    let zz = carry_columns(zz_c0, zz_c1, zz_c2, zz_c3, zz_c4);
+    let xpy = fe_add(px, py);
+    let sum_d0 = xpy[0] *% 2;
+    let sum_d1 = xpy[1] *% 2;
+    let sum_d2 = xpy[2] *% 2;
+    let sum_d3 = xpy[3] *% 2;
+    let sum_m3 = xpy[3] *% 19;
+    let sum_m4 = xpy[4] *% 19;
+    let sum_c0 = mac(mac(multiply_add(xpy[0], xpy[0], 0, 0), sum_d1, sum_m4), sum_d2, sum_m3);
+    let sum_c1 = mac(mac(multiply_add(sum_d0, xpy[1], 0, 0), xpy[3], sum_m3), sum_d2, sum_m4);
+    let sum_c2 = mac(mac(multiply_add(sum_d0, xpy[2], 0, 0), xpy[1], xpy[1]), sum_d3, sum_m4);
+    let sum_c3 = mac(mac(multiply_add(sum_d0, xpy[3], 0, 0), sum_d1, xpy[2]), xpy[4], sum_m4);
+    let sum_c4 = mac(mac(multiply_add(sum_d0, xpy[4], 0, 0), sum_d1, xpy[3]), xpy[2], xpy[2]);
+    let sum = carry_columns(sum_c0, sum_c1, sum_c2, sum_c3, sum_c4);
+    let yy_plus_xx = fe_add(yy, xx);
+    let yy_minus_xx = fe_sub(yy, xx);
+    let cx = fe_sub(sum, yy_plus_xx);
+    let cy = yy_plus_xx;
+    let cz = yy_minus_xx;
+    let zz_twice = fe_add(zz, zz);
+    let ct = fe_sub(zz_twice, yy_minus_xx);
+    let rx1 = ct[1] *% 19;
+    let rx2 = ct[2] *% 19;
+    let rx3 = ct[3] *% 19;
+    let rx4 = ct[4] *% 19;
+    let rx_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[0], 0, 0), cx[1], rx4), cx[2], rx3), cx[3], rx2),
+        cx[4],
+        rx1,
+    );
+    let rx_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[1], 0, 0), cx[1], ct[0]), cx[2], rx4), cx[3], rx3),
+        cx[4],
+        rx2,
+    );
+    let rx_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[2], 0, 0), cx[1], ct[1]), cx[2], ct[0]), cx[3], rx4),
+        cx[4],
+        rx3,
+    );
+    let rx_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[3], 0, 0), cx[1], ct[2]), cx[2], ct[1]), cx[3], ct[0]),
+        cx[4],
+        rx4,
+    );
+    let rx_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[4], 0, 0), cx[1], ct[3]), cx[2], ct[2]), cx[3], ct[1]),
+        cx[4],
+        ct[0],
+    );
+    let rx = carry_columns(rx_c0, rx_c1, rx_c2, rx_c3, rx_c4);
+    let ry1 = cz[1] *% 19;
+    let ry2 = cz[2] *% 19;
+    let ry3 = cz[3] *% 19;
+    let ry4 = cz[4] *% 19;
+    let ry_c0 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[0], 0, 0), cy[1], ry4), cy[2], ry3), cy[3], ry2),
+        cy[4],
+        ry1,
+    );
+    let ry_c1 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[1], 0, 0), cy[1], cz[0]), cy[2], ry4), cy[3], ry3),
+        cy[4],
+        ry2,
+    );
+    let ry_c2 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[2], 0, 0), cy[1], cz[1]), cy[2], cz[0]), cy[3], ry4),
+        cy[4],
+        ry3,
+    );
+    let ry_c3 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[3], 0, 0), cy[1], cz[2]), cy[2], cz[1]), cy[3], cz[0]),
+        cy[4],
+        ry4,
+    );
+    let ry_c4 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[4], 0, 0), cy[1], cz[3]), cy[2], cz[2]), cy[3], cz[1]),
+        cy[4],
+        cz[0],
+    );
+    let ry = carry_columns(ry_c0, ry_c1, ry_c2, ry_c3, ry_c4);
+    let rz1 = ct[1] *% 19;
+    let rz2 = ct[2] *% 19;
+    let rz3 = ct[3] *% 19;
+    let rz4 = ct[4] *% 19;
+    let rz_c0 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[0], 0, 0), cz[1], rz4), cz[2], rz3), cz[3], rz2),
+        cz[4],
+        rz1,
+    );
+    let rz_c1 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[1], 0, 0), cz[1], ct[0]), cz[2], rz4), cz[3], rz3),
+        cz[4],
+        rz2,
+    );
+    let rz_c2 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[2], 0, 0), cz[1], ct[1]), cz[2], ct[0]), cz[3], rz4),
+        cz[4],
+        rz3,
+    );
+    let rz_c3 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[3], 0, 0), cz[1], ct[2]), cz[2], ct[1]), cz[3], ct[0]),
+        cz[4],
+        rz4,
+    );
+    let rz_c4 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[4], 0, 0), cz[1], ct[3]), cz[2], ct[2]), cz[3], ct[1]),
+        cz[4],
+        ct[0],
+    );
+    let rz = carry_columns(rz_c0, rz_c1, rz_c2, rz_c3, rz_c4);
+    Projective { x: rx, y: ry, z: rz }
+}
+
+// to_extended(double(p)), with the field products inline.
+fn double_extended(p: Projective) -> Point {
+    let px = p.x;
+    let py = p.y;
+    let pz = p.z;
+    let xx_d0 = px[0] *% 2;
+    let xx_d1 = px[1] *% 2;
+    let xx_d2 = px[2] *% 2;
+    let xx_d3 = px[3] *% 2;
+    let xx_m3 = px[3] *% 19;
+    let xx_m4 = px[4] *% 19;
+    let xx_c0 = mac(mac(multiply_add(px[0], px[0], 0, 0), xx_d1, xx_m4), xx_d2, xx_m3);
+    let xx_c1 = mac(mac(multiply_add(xx_d0, px[1], 0, 0), px[3], xx_m3), xx_d2, xx_m4);
+    let xx_c2 = mac(mac(multiply_add(xx_d0, px[2], 0, 0), px[1], px[1]), xx_d3, xx_m4);
+    let xx_c3 = mac(mac(multiply_add(xx_d0, px[3], 0, 0), xx_d1, px[2]), px[4], xx_m4);
+    let xx_c4 = mac(mac(multiply_add(xx_d0, px[4], 0, 0), xx_d1, px[3]), px[2], px[2]);
+    let xx = carry_columns(xx_c0, xx_c1, xx_c2, xx_c3, xx_c4);
+    let yy_d0 = py[0] *% 2;
+    let yy_d1 = py[1] *% 2;
+    let yy_d2 = py[2] *% 2;
+    let yy_d3 = py[3] *% 2;
+    let yy_m3 = py[3] *% 19;
+    let yy_m4 = py[4] *% 19;
+    let yy_c0 = mac(mac(multiply_add(py[0], py[0], 0, 0), yy_d1, yy_m4), yy_d2, yy_m3);
+    let yy_c1 = mac(mac(multiply_add(yy_d0, py[1], 0, 0), py[3], yy_m3), yy_d2, yy_m4);
+    let yy_c2 = mac(mac(multiply_add(yy_d0, py[2], 0, 0), py[1], py[1]), yy_d3, yy_m4);
+    let yy_c3 = mac(mac(multiply_add(yy_d0, py[3], 0, 0), yy_d1, py[2]), py[4], yy_m4);
+    let yy_c4 = mac(mac(multiply_add(yy_d0, py[4], 0, 0), yy_d1, py[3]), py[2], py[2]);
+    let yy = carry_columns(yy_c0, yy_c1, yy_c2, yy_c3, yy_c4);
+    let zz_d0 = pz[0] *% 2;
+    let zz_d1 = pz[1] *% 2;
+    let zz_d2 = pz[2] *% 2;
+    let zz_d3 = pz[3] *% 2;
+    let zz_m3 = pz[3] *% 19;
+    let zz_m4 = pz[4] *% 19;
+    let zz_c0 = mac(mac(multiply_add(pz[0], pz[0], 0, 0), zz_d1, zz_m4), zz_d2, zz_m3);
+    let zz_c1 = mac(mac(multiply_add(zz_d0, pz[1], 0, 0), pz[3], zz_m3), zz_d2, zz_m4);
+    let zz_c2 = mac(mac(multiply_add(zz_d0, pz[2], 0, 0), pz[1], pz[1]), zz_d3, zz_m4);
+    let zz_c3 = mac(mac(multiply_add(zz_d0, pz[3], 0, 0), zz_d1, pz[2]), pz[4], zz_m4);
+    let zz_c4 = mac(mac(multiply_add(zz_d0, pz[4], 0, 0), zz_d1, pz[3]), pz[2], pz[2]);
+    let zz = carry_columns(zz_c0, zz_c1, zz_c2, zz_c3, zz_c4);
+    let xpy = fe_add(px, py);
+    let sum_d0 = xpy[0] *% 2;
+    let sum_d1 = xpy[1] *% 2;
+    let sum_d2 = xpy[2] *% 2;
+    let sum_d3 = xpy[3] *% 2;
+    let sum_m3 = xpy[3] *% 19;
+    let sum_m4 = xpy[4] *% 19;
+    let sum_c0 = mac(mac(multiply_add(xpy[0], xpy[0], 0, 0), sum_d1, sum_m4), sum_d2, sum_m3);
+    let sum_c1 = mac(mac(multiply_add(sum_d0, xpy[1], 0, 0), xpy[3], sum_m3), sum_d2, sum_m4);
+    let sum_c2 = mac(mac(multiply_add(sum_d0, xpy[2], 0, 0), xpy[1], xpy[1]), sum_d3, sum_m4);
+    let sum_c3 = mac(mac(multiply_add(sum_d0, xpy[3], 0, 0), sum_d1, xpy[2]), xpy[4], sum_m4);
+    let sum_c4 = mac(mac(multiply_add(sum_d0, xpy[4], 0, 0), sum_d1, xpy[3]), xpy[2], xpy[2]);
+    let sum = carry_columns(sum_c0, sum_c1, sum_c2, sum_c3, sum_c4);
+    let yy_plus_xx = fe_add(yy, xx);
+    let yy_minus_xx = fe_sub(yy, xx);
+    let cx = fe_sub(sum, yy_plus_xx);
+    let cy = yy_plus_xx;
+    let cz = yy_minus_xx;
+    let zz_twice = fe_add(zz, zz);
+    let ct = fe_sub(zz_twice, yy_minus_xx);
+    let rx1 = ct[1] *% 19;
+    let rx2 = ct[2] *% 19;
+    let rx3 = ct[3] *% 19;
+    let rx4 = ct[4] *% 19;
+    let rx_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[0], 0, 0), cx[1], rx4), cx[2], rx3), cx[3], rx2),
+        cx[4],
+        rx1,
+    );
+    let rx_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[1], 0, 0), cx[1], ct[0]), cx[2], rx4), cx[3], rx3),
+        cx[4],
+        rx2,
+    );
+    let rx_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[2], 0, 0), cx[1], ct[1]), cx[2], ct[0]), cx[3], rx4),
+        cx[4],
+        rx3,
+    );
+    let rx_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[3], 0, 0), cx[1], ct[2]), cx[2], ct[1]), cx[3], ct[0]),
+        cx[4],
+        rx4,
+    );
+    let rx_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[4], 0, 0), cx[1], ct[3]), cx[2], ct[2]), cx[3], ct[1]),
+        cx[4],
+        ct[0],
+    );
+    let rx = carry_columns(rx_c0, rx_c1, rx_c2, rx_c3, rx_c4);
+    let ry1 = cz[1] *% 19;
+    let ry2 = cz[2] *% 19;
+    let ry3 = cz[3] *% 19;
+    let ry4 = cz[4] *% 19;
+    let ry_c0 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[0], 0, 0), cy[1], ry4), cy[2], ry3), cy[3], ry2),
+        cy[4],
+        ry1,
+    );
+    let ry_c1 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[1], 0, 0), cy[1], cz[0]), cy[2], ry4), cy[3], ry3),
+        cy[4],
+        ry2,
+    );
+    let ry_c2 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[2], 0, 0), cy[1], cz[1]), cy[2], cz[0]), cy[3], ry4),
+        cy[4],
+        ry3,
+    );
+    let ry_c3 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[3], 0, 0), cy[1], cz[2]), cy[2], cz[1]), cy[3], cz[0]),
+        cy[4],
+        ry4,
+    );
+    let ry_c4 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[4], 0, 0), cy[1], cz[3]), cy[2], cz[2]), cy[3], cz[1]),
+        cy[4],
+        cz[0],
+    );
+    let ry = carry_columns(ry_c0, ry_c1, ry_c2, ry_c3, ry_c4);
+    let rz1 = ct[1] *% 19;
+    let rz2 = ct[2] *% 19;
+    let rz3 = ct[3] *% 19;
+    let rz4 = ct[4] *% 19;
+    let rz_c0 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[0], 0, 0), cz[1], rz4), cz[2], rz3), cz[3], rz2),
+        cz[4],
+        rz1,
+    );
+    let rz_c1 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[1], 0, 0), cz[1], ct[0]), cz[2], rz4), cz[3], rz3),
+        cz[4],
+        rz2,
+    );
+    let rz_c2 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[2], 0, 0), cz[1], ct[1]), cz[2], ct[0]), cz[3], rz4),
+        cz[4],
+        rz3,
+    );
+    let rz_c3 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[3], 0, 0), cz[1], ct[2]), cz[2], ct[1]), cz[3], ct[0]),
+        cz[4],
+        rz4,
+    );
+    let rz_c4 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[4], 0, 0), cz[1], ct[3]), cz[2], ct[2]), cz[3], ct[1]),
+        cz[4],
+        ct[0],
+    );
+    let rz = carry_columns(rz_c0, rz_c1, rz_c2, rz_c3, rz_c4);
+    let rt1 = cy[1] *% 19;
+    let rt2 = cy[2] *% 19;
+    let rt3 = cy[3] *% 19;
+    let rt4 = cy[4] *% 19;
+    let rt_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[0], 0, 0), cx[1], rt4), cx[2], rt3), cx[3], rt2),
+        cx[4],
+        rt1,
+    );
+    let rt_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[1], 0, 0), cx[1], cy[0]), cx[2], rt4), cx[3], rt3),
+        cx[4],
+        rt2,
+    );
+    let rt_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[2], 0, 0), cx[1], cy[1]), cx[2], cy[0]), cx[3], rt4),
+        cx[4],
+        rt3,
+    );
+    let rt_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[3], 0, 0), cx[1], cy[2]), cx[2], cy[1]), cx[3], cy[0]),
+        cx[4],
+        rt4,
+    );
+    let rt_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[4], 0, 0), cx[1], cy[3]), cx[2], cy[2]), cx[3], cy[1]),
+        cx[4],
+        cy[0],
+    );
+    let rt = carry_columns(rt_c0, rt_c1, rt_c2, rt_c3, rt_c4);
+    Point { x: rx, y: ry, z: rz, t: rt }
+}
+
+// to_projective(add_niels(p, q)), with the field products inline.
+fn niels_projective(p: Point, q: Niels) -> Projective {
+    let px = p.x;
+    let py = p.y;
+    let pz = p.z;
+    let pt = p.t;
+    let qplus = q.plus;
+    let qminus = q.minus;
+    let qz = q.z;
+    let qt2d = q.t2d;
+    let ypx = fe_add(py, px);
+    let pp1 = qplus[1] *% 19;
+    let pp2 = qplus[2] *% 19;
+    let pp3 = qplus[3] *% 19;
+    let pp4 = qplus[4] *% 19;
+    let pp_c0 = mac(
+        mac(mac(mac(multiply_add(ypx[0], qplus[0], 0, 0), ypx[1], pp4), ypx[2], pp3), ypx[3], pp2),
+        ypx[4],
+        pp1,
+    );
+    let pp_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[1], 0, 0), ypx[1], qplus[0]), ypx[2], pp4),
+            ypx[3],
+            pp3,
+        ),
+        ypx[4],
+        pp2,
+    );
+    let pp_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[2], 0, 0), ypx[1], qplus[1]), ypx[2], qplus[0]),
+            ypx[3],
+            pp4,
+        ),
+        ypx[4],
+        pp3,
+    );
+    let pp_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[3], 0, 0), ypx[1], qplus[2]), ypx[2], qplus[1]),
+            ypx[3],
+            qplus[0],
+        ),
+        ypx[4],
+        pp4,
+    );
+    let pp_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[4], 0, 0), ypx[1], qplus[3]), ypx[2], qplus[2]),
+            ypx[3],
+            qplus[1],
+        ),
+        ypx[4],
+        qplus[0],
+    );
+    let pp = carry_columns(pp_c0, pp_c1, pp_c2, pp_c3, pp_c4);
+    let ymx = fe_sub(py, px);
+    let mm1 = qminus[1] *% 19;
+    let mm2 = qminus[2] *% 19;
+    let mm3 = qminus[3] *% 19;
+    let mm4 = qminus[4] *% 19;
+    let mm_c0 = mac(
+        mac(mac(mac(multiply_add(ymx[0], qminus[0], 0, 0), ymx[1], mm4), ymx[2], mm3), ymx[3], mm2),
+        ymx[4],
+        mm1,
+    );
+    let mm_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[1], 0, 0), ymx[1], qminus[0]), ymx[2], mm4),
+            ymx[3],
+            mm3,
+        ),
+        ymx[4],
+        mm2,
+    );
+    let mm_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[2], 0, 0), ymx[1], qminus[1]), ymx[2], qminus[0]),
+            ymx[3],
+            mm4,
+        ),
+        ymx[4],
+        mm3,
+    );
+    let mm_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[3], 0, 0), ymx[1], qminus[2]), ymx[2], qminus[1]),
+            ymx[3],
+            qminus[0],
+        ),
+        ymx[4],
+        mm4,
+    );
+    let mm_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[4], 0, 0), ymx[1], qminus[3]), ymx[2], qminus[2]),
+            ymx[3],
+            qminus[1],
+        ),
+        ymx[4],
+        qminus[0],
+    );
+    let mm = carry_columns(mm_c0, mm_c1, mm_c2, mm_c3, mm_c4);
+    let tt1 = qt2d[1] *% 19;
+    let tt2 = qt2d[2] *% 19;
+    let tt3 = qt2d[3] *% 19;
+    let tt4 = qt2d[4] *% 19;
+    let tt_c0 = mac(
+        mac(mac(mac(multiply_add(pt[0], qt2d[0], 0, 0), pt[1], tt4), pt[2], tt3), pt[3], tt2),
+        pt[4],
+        tt1,
+    );
+    let tt_c1 = mac(
+        mac(mac(mac(multiply_add(pt[0], qt2d[1], 0, 0), pt[1], qt2d[0]), pt[2], tt4), pt[3], tt3),
+        pt[4],
+        tt2,
+    );
+    let tt_c2 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qt2d[2], 0, 0), pt[1], qt2d[1]), pt[2], qt2d[0]),
+            pt[3],
+            tt4,
+        ),
+        pt[4],
+        tt3,
+    );
+    let tt_c3 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qt2d[3], 0, 0), pt[1], qt2d[2]), pt[2], qt2d[1]),
+            pt[3],
+            qt2d[0],
+        ),
+        pt[4],
+        tt4,
+    );
+    let tt_c4 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qt2d[4], 0, 0), pt[1], qt2d[3]), pt[2], qt2d[2]),
+            pt[3],
+            qt2d[1],
+        ),
+        pt[4],
+        qt2d[0],
+    );
+    let tt = carry_columns(tt_c0, tt_c1, tt_c2, tt_c3, tt_c4);
+    let zz1 = qz[1] *% 19;
+    let zz2 = qz[2] *% 19;
+    let zz3 = qz[3] *% 19;
+    let zz4 = qz[4] *% 19;
+    let zz_c0 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[0], 0, 0), pz[1], zz4), pz[2], zz3), pz[3], zz2),
+        pz[4],
+        zz1,
+    );
+    let zz_c1 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[1], 0, 0), pz[1], qz[0]), pz[2], zz4), pz[3], zz3),
+        pz[4],
+        zz2,
+    );
+    let zz_c2 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[2], 0, 0), pz[1], qz[1]), pz[2], qz[0]), pz[3], zz4),
+        pz[4],
+        zz3,
+    );
+    let zz_c3 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[3], 0, 0), pz[1], qz[2]), pz[2], qz[1]), pz[3], qz[0]),
+        pz[4],
+        zz4,
+    );
+    let zz_c4 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[4], 0, 0), pz[1], qz[3]), pz[2], qz[2]), pz[3], qz[1]),
+        pz[4],
+        qz[0],
+    );
+    let zz = carry_columns(zz_c0, zz_c1, zz_c2, zz_c3, zz_c4);
+    let zz_twice = fe_add(zz, zz);
+    let cx = fe_sub(pp, mm);
+    let cy = fe_add(pp, mm);
+    let cz = fe_add(zz_twice, tt);
+    let ct = fe_sub(zz_twice, tt);
+    let rx1 = ct[1] *% 19;
+    let rx2 = ct[2] *% 19;
+    let rx3 = ct[3] *% 19;
+    let rx4 = ct[4] *% 19;
+    let rx_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[0], 0, 0), cx[1], rx4), cx[2], rx3), cx[3], rx2),
+        cx[4],
+        rx1,
+    );
+    let rx_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[1], 0, 0), cx[1], ct[0]), cx[2], rx4), cx[3], rx3),
+        cx[4],
+        rx2,
+    );
+    let rx_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[2], 0, 0), cx[1], ct[1]), cx[2], ct[0]), cx[3], rx4),
+        cx[4],
+        rx3,
+    );
+    let rx_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[3], 0, 0), cx[1], ct[2]), cx[2], ct[1]), cx[3], ct[0]),
+        cx[4],
+        rx4,
+    );
+    let rx_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[4], 0, 0), cx[1], ct[3]), cx[2], ct[2]), cx[3], ct[1]),
+        cx[4],
+        ct[0],
+    );
+    let rx = carry_columns(rx_c0, rx_c1, rx_c2, rx_c3, rx_c4);
+    let ry1 = cz[1] *% 19;
+    let ry2 = cz[2] *% 19;
+    let ry3 = cz[3] *% 19;
+    let ry4 = cz[4] *% 19;
+    let ry_c0 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[0], 0, 0), cy[1], ry4), cy[2], ry3), cy[3], ry2),
+        cy[4],
+        ry1,
+    );
+    let ry_c1 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[1], 0, 0), cy[1], cz[0]), cy[2], ry4), cy[3], ry3),
+        cy[4],
+        ry2,
+    );
+    let ry_c2 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[2], 0, 0), cy[1], cz[1]), cy[2], cz[0]), cy[3], ry4),
+        cy[4],
+        ry3,
+    );
+    let ry_c3 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[3], 0, 0), cy[1], cz[2]), cy[2], cz[1]), cy[3], cz[0]),
+        cy[4],
+        ry4,
+    );
+    let ry_c4 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[4], 0, 0), cy[1], cz[3]), cy[2], cz[2]), cy[3], cz[1]),
+        cy[4],
+        cz[0],
+    );
+    let ry = carry_columns(ry_c0, ry_c1, ry_c2, ry_c3, ry_c4);
+    let rz1 = ct[1] *% 19;
+    let rz2 = ct[2] *% 19;
+    let rz3 = ct[3] *% 19;
+    let rz4 = ct[4] *% 19;
+    let rz_c0 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[0], 0, 0), cz[1], rz4), cz[2], rz3), cz[3], rz2),
+        cz[4],
+        rz1,
+    );
+    let rz_c1 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[1], 0, 0), cz[1], ct[0]), cz[2], rz4), cz[3], rz3),
+        cz[4],
+        rz2,
+    );
+    let rz_c2 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[2], 0, 0), cz[1], ct[1]), cz[2], ct[0]), cz[3], rz4),
+        cz[4],
+        rz3,
+    );
+    let rz_c3 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[3], 0, 0), cz[1], ct[2]), cz[2], ct[1]), cz[3], ct[0]),
+        cz[4],
+        rz4,
+    );
+    let rz_c4 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[4], 0, 0), cz[1], ct[3]), cz[2], ct[2]), cz[3], ct[1]),
+        cz[4],
+        ct[0],
+    );
+    let rz = carry_columns(rz_c0, rz_c1, rz_c2, rz_c3, rz_c4);
+    Projective { x: rx, y: ry, z: rz }
+}
+
+// to_extended(add_niels(p, q)), with the field products inline.
+fn niels_extended(p: Point, q: Niels) -> Point {
+    let px = p.x;
+    let py = p.y;
+    let pz = p.z;
+    let pt = p.t;
+    let qplus = q.plus;
+    let qminus = q.minus;
+    let qz = q.z;
+    let qt2d = q.t2d;
+    let ypx = fe_add(py, px);
+    let pp1 = qplus[1] *% 19;
+    let pp2 = qplus[2] *% 19;
+    let pp3 = qplus[3] *% 19;
+    let pp4 = qplus[4] *% 19;
+    let pp_c0 = mac(
+        mac(mac(mac(multiply_add(ypx[0], qplus[0], 0, 0), ypx[1], pp4), ypx[2], pp3), ypx[3], pp2),
+        ypx[4],
+        pp1,
+    );
+    let pp_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[1], 0, 0), ypx[1], qplus[0]), ypx[2], pp4),
+            ypx[3],
+            pp3,
+        ),
+        ypx[4],
+        pp2,
+    );
+    let pp_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[2], 0, 0), ypx[1], qplus[1]), ypx[2], qplus[0]),
+            ypx[3],
+            pp4,
+        ),
+        ypx[4],
+        pp3,
+    );
+    let pp_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[3], 0, 0), ypx[1], qplus[2]), ypx[2], qplus[1]),
+            ypx[3],
+            qplus[0],
+        ),
+        ypx[4],
+        pp4,
+    );
+    let pp_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[4], 0, 0), ypx[1], qplus[3]), ypx[2], qplus[2]),
+            ypx[3],
+            qplus[1],
+        ),
+        ypx[4],
+        qplus[0],
+    );
+    let pp = carry_columns(pp_c0, pp_c1, pp_c2, pp_c3, pp_c4);
+    let ymx = fe_sub(py, px);
+    let mm1 = qminus[1] *% 19;
+    let mm2 = qminus[2] *% 19;
+    let mm3 = qminus[3] *% 19;
+    let mm4 = qminus[4] *% 19;
+    let mm_c0 = mac(
+        mac(mac(mac(multiply_add(ymx[0], qminus[0], 0, 0), ymx[1], mm4), ymx[2], mm3), ymx[3], mm2),
+        ymx[4],
+        mm1,
+    );
+    let mm_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[1], 0, 0), ymx[1], qminus[0]), ymx[2], mm4),
+            ymx[3],
+            mm3,
+        ),
+        ymx[4],
+        mm2,
+    );
+    let mm_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[2], 0, 0), ymx[1], qminus[1]), ymx[2], qminus[0]),
+            ymx[3],
+            mm4,
+        ),
+        ymx[4],
+        mm3,
+    );
+    let mm_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[3], 0, 0), ymx[1], qminus[2]), ymx[2], qminus[1]),
+            ymx[3],
+            qminus[0],
+        ),
+        ymx[4],
+        mm4,
+    );
+    let mm_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[4], 0, 0), ymx[1], qminus[3]), ymx[2], qminus[2]),
+            ymx[3],
+            qminus[1],
+        ),
+        ymx[4],
+        qminus[0],
+    );
+    let mm = carry_columns(mm_c0, mm_c1, mm_c2, mm_c3, mm_c4);
+    let tt1 = qt2d[1] *% 19;
+    let tt2 = qt2d[2] *% 19;
+    let tt3 = qt2d[3] *% 19;
+    let tt4 = qt2d[4] *% 19;
+    let tt_c0 = mac(
+        mac(mac(mac(multiply_add(pt[0], qt2d[0], 0, 0), pt[1], tt4), pt[2], tt3), pt[3], tt2),
+        pt[4],
+        tt1,
+    );
+    let tt_c1 = mac(
+        mac(mac(mac(multiply_add(pt[0], qt2d[1], 0, 0), pt[1], qt2d[0]), pt[2], tt4), pt[3], tt3),
+        pt[4],
+        tt2,
+    );
+    let tt_c2 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qt2d[2], 0, 0), pt[1], qt2d[1]), pt[2], qt2d[0]),
+            pt[3],
+            tt4,
+        ),
+        pt[4],
+        tt3,
+    );
+    let tt_c3 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qt2d[3], 0, 0), pt[1], qt2d[2]), pt[2], qt2d[1]),
+            pt[3],
+            qt2d[0],
+        ),
+        pt[4],
+        tt4,
+    );
+    let tt_c4 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qt2d[4], 0, 0), pt[1], qt2d[3]), pt[2], qt2d[2]),
+            pt[3],
+            qt2d[1],
+        ),
+        pt[4],
+        qt2d[0],
+    );
+    let tt = carry_columns(tt_c0, tt_c1, tt_c2, tt_c3, tt_c4);
+    let zz1 = qz[1] *% 19;
+    let zz2 = qz[2] *% 19;
+    let zz3 = qz[3] *% 19;
+    let zz4 = qz[4] *% 19;
+    let zz_c0 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[0], 0, 0), pz[1], zz4), pz[2], zz3), pz[3], zz2),
+        pz[4],
+        zz1,
+    );
+    let zz_c1 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[1], 0, 0), pz[1], qz[0]), pz[2], zz4), pz[3], zz3),
+        pz[4],
+        zz2,
+    );
+    let zz_c2 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[2], 0, 0), pz[1], qz[1]), pz[2], qz[0]), pz[3], zz4),
+        pz[4],
+        zz3,
+    );
+    let zz_c3 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[3], 0, 0), pz[1], qz[2]), pz[2], qz[1]), pz[3], qz[0]),
+        pz[4],
+        zz4,
+    );
+    let zz_c4 = mac(
+        mac(mac(mac(multiply_add(pz[0], qz[4], 0, 0), pz[1], qz[3]), pz[2], qz[2]), pz[3], qz[1]),
+        pz[4],
+        qz[0],
+    );
+    let zz = carry_columns(zz_c0, zz_c1, zz_c2, zz_c3, zz_c4);
+    let zz_twice = fe_add(zz, zz);
+    let cx = fe_sub(pp, mm);
+    let cy = fe_add(pp, mm);
+    let cz = fe_add(zz_twice, tt);
+    let ct = fe_sub(zz_twice, tt);
+    let rx1 = ct[1] *% 19;
+    let rx2 = ct[2] *% 19;
+    let rx3 = ct[3] *% 19;
+    let rx4 = ct[4] *% 19;
+    let rx_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[0], 0, 0), cx[1], rx4), cx[2], rx3), cx[3], rx2),
+        cx[4],
+        rx1,
+    );
+    let rx_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[1], 0, 0), cx[1], ct[0]), cx[2], rx4), cx[3], rx3),
+        cx[4],
+        rx2,
+    );
+    let rx_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[2], 0, 0), cx[1], ct[1]), cx[2], ct[0]), cx[3], rx4),
+        cx[4],
+        rx3,
+    );
+    let rx_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[3], 0, 0), cx[1], ct[2]), cx[2], ct[1]), cx[3], ct[0]),
+        cx[4],
+        rx4,
+    );
+    let rx_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[4], 0, 0), cx[1], ct[3]), cx[2], ct[2]), cx[3], ct[1]),
+        cx[4],
+        ct[0],
+    );
+    let rx = carry_columns(rx_c0, rx_c1, rx_c2, rx_c3, rx_c4);
+    let ry1 = cz[1] *% 19;
+    let ry2 = cz[2] *% 19;
+    let ry3 = cz[3] *% 19;
+    let ry4 = cz[4] *% 19;
+    let ry_c0 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[0], 0, 0), cy[1], ry4), cy[2], ry3), cy[3], ry2),
+        cy[4],
+        ry1,
+    );
+    let ry_c1 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[1], 0, 0), cy[1], cz[0]), cy[2], ry4), cy[3], ry3),
+        cy[4],
+        ry2,
+    );
+    let ry_c2 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[2], 0, 0), cy[1], cz[1]), cy[2], cz[0]), cy[3], ry4),
+        cy[4],
+        ry3,
+    );
+    let ry_c3 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[3], 0, 0), cy[1], cz[2]), cy[2], cz[1]), cy[3], cz[0]),
+        cy[4],
+        ry4,
+    );
+    let ry_c4 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[4], 0, 0), cy[1], cz[3]), cy[2], cz[2]), cy[3], cz[1]),
+        cy[4],
+        cz[0],
+    );
+    let ry = carry_columns(ry_c0, ry_c1, ry_c2, ry_c3, ry_c4);
+    let rz1 = ct[1] *% 19;
+    let rz2 = ct[2] *% 19;
+    let rz3 = ct[3] *% 19;
+    let rz4 = ct[4] *% 19;
+    let rz_c0 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[0], 0, 0), cz[1], rz4), cz[2], rz3), cz[3], rz2),
+        cz[4],
+        rz1,
+    );
+    let rz_c1 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[1], 0, 0), cz[1], ct[0]), cz[2], rz4), cz[3], rz3),
+        cz[4],
+        rz2,
+    );
+    let rz_c2 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[2], 0, 0), cz[1], ct[1]), cz[2], ct[0]), cz[3], rz4),
+        cz[4],
+        rz3,
+    );
+    let rz_c3 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[3], 0, 0), cz[1], ct[2]), cz[2], ct[1]), cz[3], ct[0]),
+        cz[4],
+        rz4,
+    );
+    let rz_c4 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[4], 0, 0), cz[1], ct[3]), cz[2], ct[2]), cz[3], ct[1]),
+        cz[4],
+        ct[0],
+    );
+    let rz = carry_columns(rz_c0, rz_c1, rz_c2, rz_c3, rz_c4);
+    let rt1 = cy[1] *% 19;
+    let rt2 = cy[2] *% 19;
+    let rt3 = cy[3] *% 19;
+    let rt4 = cy[4] *% 19;
+    let rt_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[0], 0, 0), cx[1], rt4), cx[2], rt3), cx[3], rt2),
+        cx[4],
+        rt1,
+    );
+    let rt_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[1], 0, 0), cx[1], cy[0]), cx[2], rt4), cx[3], rt3),
+        cx[4],
+        rt2,
+    );
+    let rt_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[2], 0, 0), cx[1], cy[1]), cx[2], cy[0]), cx[3], rt4),
+        cx[4],
+        rt3,
+    );
+    let rt_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[3], 0, 0), cx[1], cy[2]), cx[2], cy[1]), cx[3], cy[0]),
+        cx[4],
+        rt4,
+    );
+    let rt_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[4], 0, 0), cx[1], cy[3]), cx[2], cy[2]), cx[3], cy[1]),
+        cx[4],
+        cy[0],
+    );
+    let rt = carry_columns(rt_c0, rt_c1, rt_c2, rt_c3, rt_c4);
+    Point { x: rx, y: ry, z: rz, t: rt }
+}
+
+// to_projective(add_affine(p, q)), with the field products inline.
+fn affine_projective(p: Point, q: Affine) -> Projective {
+    let px = p.x;
+    let py = p.y;
+    let pz = p.z;
+    let pt = p.t;
+    let qplus = q.plus;
+    let qminus = q.minus;
+    let qxy2d = q.xy2d;
+    let ypx = fe_add(py, px);
+    let pp1 = qplus[1] *% 19;
+    let pp2 = qplus[2] *% 19;
+    let pp3 = qplus[3] *% 19;
+    let pp4 = qplus[4] *% 19;
+    let pp_c0 = mac(
+        mac(mac(mac(multiply_add(ypx[0], qplus[0], 0, 0), ypx[1], pp4), ypx[2], pp3), ypx[3], pp2),
+        ypx[4],
+        pp1,
+    );
+    let pp_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[1], 0, 0), ypx[1], qplus[0]), ypx[2], pp4),
+            ypx[3],
+            pp3,
+        ),
+        ypx[4],
+        pp2,
+    );
+    let pp_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[2], 0, 0), ypx[1], qplus[1]), ypx[2], qplus[0]),
+            ypx[3],
+            pp4,
+        ),
+        ypx[4],
+        pp3,
+    );
+    let pp_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[3], 0, 0), ypx[1], qplus[2]), ypx[2], qplus[1]),
+            ypx[3],
+            qplus[0],
+        ),
+        ypx[4],
+        pp4,
+    );
+    let pp_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[4], 0, 0), ypx[1], qplus[3]), ypx[2], qplus[2]),
+            ypx[3],
+            qplus[1],
+        ),
+        ypx[4],
+        qplus[0],
+    );
+    let pp = carry_columns(pp_c0, pp_c1, pp_c2, pp_c3, pp_c4);
+    let ymx = fe_sub(py, px);
+    let mm1 = qminus[1] *% 19;
+    let mm2 = qminus[2] *% 19;
+    let mm3 = qminus[3] *% 19;
+    let mm4 = qminus[4] *% 19;
+    let mm_c0 = mac(
+        mac(mac(mac(multiply_add(ymx[0], qminus[0], 0, 0), ymx[1], mm4), ymx[2], mm3), ymx[3], mm2),
+        ymx[4],
+        mm1,
+    );
+    let mm_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[1], 0, 0), ymx[1], qminus[0]), ymx[2], mm4),
+            ymx[3],
+            mm3,
+        ),
+        ymx[4],
+        mm2,
+    );
+    let mm_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[2], 0, 0), ymx[1], qminus[1]), ymx[2], qminus[0]),
+            ymx[3],
+            mm4,
+        ),
+        ymx[4],
+        mm3,
+    );
+    let mm_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[3], 0, 0), ymx[1], qminus[2]), ymx[2], qminus[1]),
+            ymx[3],
+            qminus[0],
+        ),
+        ymx[4],
+        mm4,
+    );
+    let mm_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[4], 0, 0), ymx[1], qminus[3]), ymx[2], qminus[2]),
+            ymx[3],
+            qminus[1],
+        ),
+        ymx[4],
+        qminus[0],
+    );
+    let mm = carry_columns(mm_c0, mm_c1, mm_c2, mm_c3, mm_c4);
+    let txy1 = qxy2d[1] *% 19;
+    let txy2 = qxy2d[2] *% 19;
+    let txy3 = qxy2d[3] *% 19;
+    let txy4 = qxy2d[4] *% 19;
+    let txy_c0 = mac(
+        mac(mac(mac(multiply_add(pt[0], qxy2d[0], 0, 0), pt[1], txy4), pt[2], txy3), pt[3], txy2),
+        pt[4],
+        txy1,
+    );
+    let txy_c1 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[1], 0, 0), pt[1], qxy2d[0]), pt[2], txy4),
+            pt[3],
+            txy3,
+        ),
+        pt[4],
+        txy2,
+    );
+    let txy_c2 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[2], 0, 0), pt[1], qxy2d[1]), pt[2], qxy2d[0]),
+            pt[3],
+            txy4,
+        ),
+        pt[4],
+        txy3,
+    );
+    let txy_c3 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[3], 0, 0), pt[1], qxy2d[2]), pt[2], qxy2d[1]),
+            pt[3],
+            qxy2d[0],
+        ),
+        pt[4],
+        txy4,
+    );
+    let txy_c4 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[4], 0, 0), pt[1], qxy2d[3]), pt[2], qxy2d[2]),
+            pt[3],
+            qxy2d[1],
+        ),
+        pt[4],
+        qxy2d[0],
+    );
+    let txy = carry_columns(txy_c0, txy_c1, txy_c2, txy_c3, txy_c4);
+    let z2 = fe_add(pz, pz);
+    let cx = fe_sub(pp, mm);
+    let cy = fe_add(pp, mm);
+    let cz = fe_add(z2, txy);
+    let ct = fe_sub(z2, txy);
+    let rx1 = ct[1] *% 19;
+    let rx2 = ct[2] *% 19;
+    let rx3 = ct[3] *% 19;
+    let rx4 = ct[4] *% 19;
+    let rx_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[0], 0, 0), cx[1], rx4), cx[2], rx3), cx[3], rx2),
+        cx[4],
+        rx1,
+    );
+    let rx_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[1], 0, 0), cx[1], ct[0]), cx[2], rx4), cx[3], rx3),
+        cx[4],
+        rx2,
+    );
+    let rx_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[2], 0, 0), cx[1], ct[1]), cx[2], ct[0]), cx[3], rx4),
+        cx[4],
+        rx3,
+    );
+    let rx_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[3], 0, 0), cx[1], ct[2]), cx[2], ct[1]), cx[3], ct[0]),
+        cx[4],
+        rx4,
+    );
+    let rx_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[4], 0, 0), cx[1], ct[3]), cx[2], ct[2]), cx[3], ct[1]),
+        cx[4],
+        ct[0],
+    );
+    let rx = carry_columns(rx_c0, rx_c1, rx_c2, rx_c3, rx_c4);
+    let ry1 = cz[1] *% 19;
+    let ry2 = cz[2] *% 19;
+    let ry3 = cz[3] *% 19;
+    let ry4 = cz[4] *% 19;
+    let ry_c0 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[0], 0, 0), cy[1], ry4), cy[2], ry3), cy[3], ry2),
+        cy[4],
+        ry1,
+    );
+    let ry_c1 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[1], 0, 0), cy[1], cz[0]), cy[2], ry4), cy[3], ry3),
+        cy[4],
+        ry2,
+    );
+    let ry_c2 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[2], 0, 0), cy[1], cz[1]), cy[2], cz[0]), cy[3], ry4),
+        cy[4],
+        ry3,
+    );
+    let ry_c3 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[3], 0, 0), cy[1], cz[2]), cy[2], cz[1]), cy[3], cz[0]),
+        cy[4],
+        ry4,
+    );
+    let ry_c4 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[4], 0, 0), cy[1], cz[3]), cy[2], cz[2]), cy[3], cz[1]),
+        cy[4],
+        cz[0],
+    );
+    let ry = carry_columns(ry_c0, ry_c1, ry_c2, ry_c3, ry_c4);
+    let rz1 = ct[1] *% 19;
+    let rz2 = ct[2] *% 19;
+    let rz3 = ct[3] *% 19;
+    let rz4 = ct[4] *% 19;
+    let rz_c0 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[0], 0, 0), cz[1], rz4), cz[2], rz3), cz[3], rz2),
+        cz[4],
+        rz1,
+    );
+    let rz_c1 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[1], 0, 0), cz[1], ct[0]), cz[2], rz4), cz[3], rz3),
+        cz[4],
+        rz2,
+    );
+    let rz_c2 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[2], 0, 0), cz[1], ct[1]), cz[2], ct[0]), cz[3], rz4),
+        cz[4],
+        rz3,
+    );
+    let rz_c3 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[3], 0, 0), cz[1], ct[2]), cz[2], ct[1]), cz[3], ct[0]),
+        cz[4],
+        rz4,
+    );
+    let rz_c4 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[4], 0, 0), cz[1], ct[3]), cz[2], ct[2]), cz[3], ct[1]),
+        cz[4],
+        ct[0],
+    );
+    let rz = carry_columns(rz_c0, rz_c1, rz_c2, rz_c3, rz_c4);
+    Projective { x: rx, y: ry, z: rz }
+}
+
+// to_extended(add_affine(p, q)), with the field products inline.
+fn affine_extended(p: Point, q: Affine) -> Point {
+    let px = p.x;
+    let py = p.y;
+    let pz = p.z;
+    let pt = p.t;
+    let qplus = q.plus;
+    let qminus = q.minus;
+    let qxy2d = q.xy2d;
+    let ypx = fe_add(py, px);
+    let pp1 = qplus[1] *% 19;
+    let pp2 = qplus[2] *% 19;
+    let pp3 = qplus[3] *% 19;
+    let pp4 = qplus[4] *% 19;
+    let pp_c0 = mac(
+        mac(mac(mac(multiply_add(ypx[0], qplus[0], 0, 0), ypx[1], pp4), ypx[2], pp3), ypx[3], pp2),
+        ypx[4],
+        pp1,
+    );
+    let pp_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[1], 0, 0), ypx[1], qplus[0]), ypx[2], pp4),
+            ypx[3],
+            pp3,
+        ),
+        ypx[4],
+        pp2,
+    );
+    let pp_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[2], 0, 0), ypx[1], qplus[1]), ypx[2], qplus[0]),
+            ypx[3],
+            pp4,
+        ),
+        ypx[4],
+        pp3,
+    );
+    let pp_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[3], 0, 0), ypx[1], qplus[2]), ypx[2], qplus[1]),
+            ypx[3],
+            qplus[0],
+        ),
+        ypx[4],
+        pp4,
+    );
+    let pp_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ypx[0], qplus[4], 0, 0), ypx[1], qplus[3]), ypx[2], qplus[2]),
+            ypx[3],
+            qplus[1],
+        ),
+        ypx[4],
+        qplus[0],
+    );
+    let pp = carry_columns(pp_c0, pp_c1, pp_c2, pp_c3, pp_c4);
+    let ymx = fe_sub(py, px);
+    let mm1 = qminus[1] *% 19;
+    let mm2 = qminus[2] *% 19;
+    let mm3 = qminus[3] *% 19;
+    let mm4 = qminus[4] *% 19;
+    let mm_c0 = mac(
+        mac(mac(mac(multiply_add(ymx[0], qminus[0], 0, 0), ymx[1], mm4), ymx[2], mm3), ymx[3], mm2),
+        ymx[4],
+        mm1,
+    );
+    let mm_c1 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[1], 0, 0), ymx[1], qminus[0]), ymx[2], mm4),
+            ymx[3],
+            mm3,
+        ),
+        ymx[4],
+        mm2,
+    );
+    let mm_c2 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[2], 0, 0), ymx[1], qminus[1]), ymx[2], qminus[0]),
+            ymx[3],
+            mm4,
+        ),
+        ymx[4],
+        mm3,
+    );
+    let mm_c3 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[3], 0, 0), ymx[1], qminus[2]), ymx[2], qminus[1]),
+            ymx[3],
+            qminus[0],
+        ),
+        ymx[4],
+        mm4,
+    );
+    let mm_c4 = mac(
+        mac(
+            mac(mac(multiply_add(ymx[0], qminus[4], 0, 0), ymx[1], qminus[3]), ymx[2], qminus[2]),
+            ymx[3],
+            qminus[1],
+        ),
+        ymx[4],
+        qminus[0],
+    );
+    let mm = carry_columns(mm_c0, mm_c1, mm_c2, mm_c3, mm_c4);
+    let txy1 = qxy2d[1] *% 19;
+    let txy2 = qxy2d[2] *% 19;
+    let txy3 = qxy2d[3] *% 19;
+    let txy4 = qxy2d[4] *% 19;
+    let txy_c0 = mac(
+        mac(mac(mac(multiply_add(pt[0], qxy2d[0], 0, 0), pt[1], txy4), pt[2], txy3), pt[3], txy2),
+        pt[4],
+        txy1,
+    );
+    let txy_c1 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[1], 0, 0), pt[1], qxy2d[0]), pt[2], txy4),
+            pt[3],
+            txy3,
+        ),
+        pt[4],
+        txy2,
+    );
+    let txy_c2 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[2], 0, 0), pt[1], qxy2d[1]), pt[2], qxy2d[0]),
+            pt[3],
+            txy4,
+        ),
+        pt[4],
+        txy3,
+    );
+    let txy_c3 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[3], 0, 0), pt[1], qxy2d[2]), pt[2], qxy2d[1]),
+            pt[3],
+            qxy2d[0],
+        ),
+        pt[4],
+        txy4,
+    );
+    let txy_c4 = mac(
+        mac(
+            mac(mac(multiply_add(pt[0], qxy2d[4], 0, 0), pt[1], qxy2d[3]), pt[2], qxy2d[2]),
+            pt[3],
+            qxy2d[1],
+        ),
+        pt[4],
+        qxy2d[0],
+    );
+    let txy = carry_columns(txy_c0, txy_c1, txy_c2, txy_c3, txy_c4);
+    let z2 = fe_add(pz, pz);
+    let cx = fe_sub(pp, mm);
+    let cy = fe_add(pp, mm);
+    let cz = fe_add(z2, txy);
+    let ct = fe_sub(z2, txy);
+    let rx1 = ct[1] *% 19;
+    let rx2 = ct[2] *% 19;
+    let rx3 = ct[3] *% 19;
+    let rx4 = ct[4] *% 19;
+    let rx_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[0], 0, 0), cx[1], rx4), cx[2], rx3), cx[3], rx2),
+        cx[4],
+        rx1,
+    );
+    let rx_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[1], 0, 0), cx[1], ct[0]), cx[2], rx4), cx[3], rx3),
+        cx[4],
+        rx2,
+    );
+    let rx_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[2], 0, 0), cx[1], ct[1]), cx[2], ct[0]), cx[3], rx4),
+        cx[4],
+        rx3,
+    );
+    let rx_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[3], 0, 0), cx[1], ct[2]), cx[2], ct[1]), cx[3], ct[0]),
+        cx[4],
+        rx4,
+    );
+    let rx_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], ct[4], 0, 0), cx[1], ct[3]), cx[2], ct[2]), cx[3], ct[1]),
+        cx[4],
+        ct[0],
+    );
+    let rx = carry_columns(rx_c0, rx_c1, rx_c2, rx_c3, rx_c4);
+    let ry1 = cz[1] *% 19;
+    let ry2 = cz[2] *% 19;
+    let ry3 = cz[3] *% 19;
+    let ry4 = cz[4] *% 19;
+    let ry_c0 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[0], 0, 0), cy[1], ry4), cy[2], ry3), cy[3], ry2),
+        cy[4],
+        ry1,
+    );
+    let ry_c1 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[1], 0, 0), cy[1], cz[0]), cy[2], ry4), cy[3], ry3),
+        cy[4],
+        ry2,
+    );
+    let ry_c2 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[2], 0, 0), cy[1], cz[1]), cy[2], cz[0]), cy[3], ry4),
+        cy[4],
+        ry3,
+    );
+    let ry_c3 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[3], 0, 0), cy[1], cz[2]), cy[2], cz[1]), cy[3], cz[0]),
+        cy[4],
+        ry4,
+    );
+    let ry_c4 = mac(
+        mac(mac(mac(multiply_add(cy[0], cz[4], 0, 0), cy[1], cz[3]), cy[2], cz[2]), cy[3], cz[1]),
+        cy[4],
+        cz[0],
+    );
+    let ry = carry_columns(ry_c0, ry_c1, ry_c2, ry_c3, ry_c4);
+    let rz1 = ct[1] *% 19;
+    let rz2 = ct[2] *% 19;
+    let rz3 = ct[3] *% 19;
+    let rz4 = ct[4] *% 19;
+    let rz_c0 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[0], 0, 0), cz[1], rz4), cz[2], rz3), cz[3], rz2),
+        cz[4],
+        rz1,
+    );
+    let rz_c1 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[1], 0, 0), cz[1], ct[0]), cz[2], rz4), cz[3], rz3),
+        cz[4],
+        rz2,
+    );
+    let rz_c2 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[2], 0, 0), cz[1], ct[1]), cz[2], ct[0]), cz[3], rz4),
+        cz[4],
+        rz3,
+    );
+    let rz_c3 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[3], 0, 0), cz[1], ct[2]), cz[2], ct[1]), cz[3], ct[0]),
+        cz[4],
+        rz4,
+    );
+    let rz_c4 = mac(
+        mac(mac(mac(multiply_add(cz[0], ct[4], 0, 0), cz[1], ct[3]), cz[2], ct[2]), cz[3], ct[1]),
+        cz[4],
+        ct[0],
+    );
+    let rz = carry_columns(rz_c0, rz_c1, rz_c2, rz_c3, rz_c4);
+    let rt1 = cy[1] *% 19;
+    let rt2 = cy[2] *% 19;
+    let rt3 = cy[3] *% 19;
+    let rt4 = cy[4] *% 19;
+    let rt_c0 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[0], 0, 0), cx[1], rt4), cx[2], rt3), cx[3], rt2),
+        cx[4],
+        rt1,
+    );
+    let rt_c1 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[1], 0, 0), cx[1], cy[0]), cx[2], rt4), cx[3], rt3),
+        cx[4],
+        rt2,
+    );
+    let rt_c2 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[2], 0, 0), cx[1], cy[1]), cx[2], cy[0]), cx[3], rt4),
+        cx[4],
+        rt3,
+    );
+    let rt_c3 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[3], 0, 0), cx[1], cy[2]), cx[2], cy[1]), cx[3], cy[0]),
+        cx[4],
+        rt4,
+    );
+    let rt_c4 = mac(
+        mac(mac(mac(multiply_add(cx[0], cy[4], 0, 0), cx[1], cy[3]), cx[2], cy[2]), cx[3], cy[1]),
+        cx[4],
+        cy[0],
+    );
+    let rt = carry_columns(rt_c0, rt_c1, rt_c2, rt_c3, rt_c4);
+    Point { x: rx, y: ry, z: rz, t: rt }
+}
+
+// One Montgomery ladder step after the masked swap, with the field products inline.
+fn ladder_step(x2: Fe, z2: Fe, x3: Fe, z3: Fe, u: Fe) -> Ladder {
+    let a = fe_add(x2, z2);
+    let aa_d0 = a[0] *% 2;
+    let aa_d1 = a[1] *% 2;
+    let aa_d2 = a[2] *% 2;
+    let aa_d3 = a[3] *% 2;
+    let aa_m3 = a[3] *% 19;
+    let aa_m4 = a[4] *% 19;
+    let aa_c0 = mac(mac(multiply_add(a[0], a[0], 0, 0), aa_d1, aa_m4), aa_d2, aa_m3);
+    let aa_c1 = mac(mac(multiply_add(aa_d0, a[1], 0, 0), a[3], aa_m3), aa_d2, aa_m4);
+    let aa_c2 = mac(mac(multiply_add(aa_d0, a[2], 0, 0), a[1], a[1]), aa_d3, aa_m4);
+    let aa_c3 = mac(mac(multiply_add(aa_d0, a[3], 0, 0), aa_d1, a[2]), a[4], aa_m4);
+    let aa_c4 = mac(mac(multiply_add(aa_d0, a[4], 0, 0), aa_d1, a[3]), a[2], a[2]);
+    let aa = carry_columns(aa_c0, aa_c1, aa_c2, aa_c3, aa_c4);
+    let b = fe_sub(x2, z2);
+    let bb_d0 = b[0] *% 2;
+    let bb_d1 = b[1] *% 2;
+    let bb_d2 = b[2] *% 2;
+    let bb_d3 = b[3] *% 2;
+    let bb_m3 = b[3] *% 19;
+    let bb_m4 = b[4] *% 19;
+    let bb_c0 = mac(mac(multiply_add(b[0], b[0], 0, 0), bb_d1, bb_m4), bb_d2, bb_m3);
+    let bb_c1 = mac(mac(multiply_add(bb_d0, b[1], 0, 0), b[3], bb_m3), bb_d2, bb_m4);
+    let bb_c2 = mac(mac(multiply_add(bb_d0, b[2], 0, 0), b[1], b[1]), bb_d3, bb_m4);
+    let bb_c3 = mac(mac(multiply_add(bb_d0, b[3], 0, 0), bb_d1, b[2]), b[4], bb_m4);
+    let bb_c4 = mac(mac(multiply_add(bb_d0, b[4], 0, 0), bb_d1, b[3]), b[2], b[2]);
+    let bb = carry_columns(bb_c0, bb_c1, bb_c2, bb_c3, bb_c4);
+    let e = fe_sub(aa, bb);
+    let c = fe_add(x3, z3);
+    let d = fe_sub(x3, z3);
+    let da1 = a[1] *% 19;
+    let da2 = a[2] *% 19;
+    let da3 = a[3] *% 19;
+    let da4 = a[4] *% 19;
+    let da_c0 = mac(
+        mac(mac(mac(multiply_add(d[0], a[0], 0, 0), d[1], da4), d[2], da3), d[3], da2),
+        d[4],
+        da1,
+    );
+    let da_c1 = mac(
+        mac(mac(mac(multiply_add(d[0], a[1], 0, 0), d[1], a[0]), d[2], da4), d[3], da3),
+        d[4],
+        da2,
+    );
+    let da_c2 = mac(
+        mac(mac(mac(multiply_add(d[0], a[2], 0, 0), d[1], a[1]), d[2], a[0]), d[3], da4),
+        d[4],
+        da3,
+    );
+    let da_c3 = mac(
+        mac(mac(mac(multiply_add(d[0], a[3], 0, 0), d[1], a[2]), d[2], a[1]), d[3], a[0]),
+        d[4],
+        da4,
+    );
+    let da_c4 = mac(
+        mac(mac(mac(multiply_add(d[0], a[4], 0, 0), d[1], a[3]), d[2], a[2]), d[3], a[1]),
+        d[4],
+        a[0],
+    );
+    let da = carry_columns(da_c0, da_c1, da_c2, da_c3, da_c4);
+    let cb1 = b[1] *% 19;
+    let cb2 = b[2] *% 19;
+    let cb3 = b[3] *% 19;
+    let cb4 = b[4] *% 19;
+    let cb_c0 = mac(
+        mac(mac(mac(multiply_add(c[0], b[0], 0, 0), c[1], cb4), c[2], cb3), c[3], cb2),
+        c[4],
+        cb1,
+    );
+    let cb_c1 = mac(
+        mac(mac(mac(multiply_add(c[0], b[1], 0, 0), c[1], b[0]), c[2], cb4), c[3], cb3),
+        c[4],
+        cb2,
+    );
+    let cb_c2 = mac(
+        mac(mac(mac(multiply_add(c[0], b[2], 0, 0), c[1], b[1]), c[2], b[0]), c[3], cb4),
+        c[4],
+        cb3,
+    );
+    let cb_c3 = mac(
+        mac(mac(mac(multiply_add(c[0], b[3], 0, 0), c[1], b[2]), c[2], b[1]), c[3], b[0]),
+        c[4],
+        cb4,
+    );
+    let cb_c4 = mac(
+        mac(mac(mac(multiply_add(c[0], b[4], 0, 0), c[1], b[3]), c[2], b[2]), c[3], b[1]),
+        c[4],
+        b[0],
+    );
+    let cb = carry_columns(cb_c0, cb_c1, cb_c2, cb_c3, cb_c4);
+    let sum = fe_add(da, cb);
+    let nx3_d0 = sum[0] *% 2;
+    let nx3_d1 = sum[1] *% 2;
+    let nx3_d2 = sum[2] *% 2;
+    let nx3_d3 = sum[3] *% 2;
+    let nx3_m3 = sum[3] *% 19;
+    let nx3_m4 = sum[4] *% 19;
+    let nx3_c0 = mac(mac(multiply_add(sum[0], sum[0], 0, 0), nx3_d1, nx3_m4), nx3_d2, nx3_m3);
+    let nx3_c1 = mac(mac(multiply_add(nx3_d0, sum[1], 0, 0), sum[3], nx3_m3), nx3_d2, nx3_m4);
+    let nx3_c2 = mac(mac(multiply_add(nx3_d0, sum[2], 0, 0), sum[1], sum[1]), nx3_d3, nx3_m4);
+    let nx3_c3 = mac(mac(multiply_add(nx3_d0, sum[3], 0, 0), nx3_d1, sum[2]), sum[4], nx3_m4);
+    let nx3_c4 = mac(mac(multiply_add(nx3_d0, sum[4], 0, 0), nx3_d1, sum[3]), sum[2], sum[2]);
+    let nx3 = carry_columns(nx3_c0, nx3_c1, nx3_c2, nx3_c3, nx3_c4);
+    let difference = fe_sub(da, cb);
+    let difference_sq_d0 = difference[0] *% 2;
+    let difference_sq_d1 = difference[1] *% 2;
+    let difference_sq_d2 = difference[2] *% 2;
+    let difference_sq_d3 = difference[3] *% 2;
+    let difference_sq_m3 = difference[3] *% 19;
+    let difference_sq_m4 = difference[4] *% 19;
+    let difference_sq_c0 = mac(
+        mac(multiply_add(difference[0], difference[0], 0, 0), difference_sq_d1, difference_sq_m4),
+        difference_sq_d2,
+        difference_sq_m3,
+    );
+    let difference_sq_c1 = mac(
+        mac(multiply_add(difference_sq_d0, difference[1], 0, 0), difference[3], difference_sq_m3),
+        difference_sq_d2,
+        difference_sq_m4,
+    );
+    let difference_sq_c2 = mac(
+        mac(multiply_add(difference_sq_d0, difference[2], 0, 0), difference[1], difference[1]),
+        difference_sq_d3,
+        difference_sq_m4,
+    );
+    let difference_sq_c3 = mac(
+        mac(multiply_add(difference_sq_d0, difference[3], 0, 0), difference_sq_d1, difference[2]),
+        difference[4],
+        difference_sq_m4,
+    );
+    let difference_sq_c4 = mac(
+        mac(multiply_add(difference_sq_d0, difference[4], 0, 0), difference_sq_d1, difference[3]),
+        difference[2],
+        difference[2],
+    );
+    let difference_sq = carry_columns(
+        difference_sq_c0,
+        difference_sq_c1,
+        difference_sq_c2,
+        difference_sq_c3,
+        difference_sq_c4,
+    );
+    let nz31 = difference_sq[1] *% 19;
+    let nz32 = difference_sq[2] *% 19;
+    let nz33 = difference_sq[3] *% 19;
+    let nz34 = difference_sq[4] *% 19;
+    let nz3_c0 = mac(
+        mac(
+            mac(mac(multiply_add(u[0], difference_sq[0], 0, 0), u[1], nz34), u[2], nz33),
+            u[3],
+            nz32,
+        ),
+        u[4],
+        nz31,
+    );
+    let nz3_c1 = mac(
+        mac(
+            mac(
+                mac(multiply_add(u[0], difference_sq[1], 0, 0), u[1], difference_sq[0]),
+                u[2],
+                nz34,
+            ),
+            u[3],
+            nz33,
+        ),
+        u[4],
+        nz32,
+    );
+    let nz3_c2 = mac(
+        mac(
+            mac(
+                mac(multiply_add(u[0], difference_sq[2], 0, 0), u[1], difference_sq[1]),
+                u[2],
+                difference_sq[0],
+            ),
+            u[3],
+            nz34,
+        ),
+        u[4],
+        nz33,
+    );
+    let nz3_c3 = mac(
+        mac(
+            mac(
+                mac(multiply_add(u[0], difference_sq[3], 0, 0), u[1], difference_sq[2]),
+                u[2],
+                difference_sq[1],
+            ),
+            u[3],
+            difference_sq[0],
+        ),
+        u[4],
+        nz34,
+    );
+    let nz3_c4 = mac(
+        mac(
+            mac(
+                mac(multiply_add(u[0], difference_sq[4], 0, 0), u[1], difference_sq[3]),
+                u[2],
+                difference_sq[2],
+            ),
+            u[3],
+            difference_sq[1],
+        ),
+        u[4],
+        difference_sq[0],
+    );
+    let nz3 = carry_columns(nz3_c0, nz3_c1, nz3_c2, nz3_c3, nz3_c4);
+    let nx21 = bb[1] *% 19;
+    let nx22 = bb[2] *% 19;
+    let nx23 = bb[3] *% 19;
+    let nx24 = bb[4] *% 19;
+    let nx2_c0 = mac(
+        mac(mac(mac(multiply_add(aa[0], bb[0], 0, 0), aa[1], nx24), aa[2], nx23), aa[3], nx22),
+        aa[4],
+        nx21,
+    );
+    let nx2_c1 = mac(
+        mac(mac(mac(multiply_add(aa[0], bb[1], 0, 0), aa[1], bb[0]), aa[2], nx24), aa[3], nx23),
+        aa[4],
+        nx22,
+    );
+    let nx2_c2 = mac(
+        mac(mac(mac(multiply_add(aa[0], bb[2], 0, 0), aa[1], bb[1]), aa[2], bb[0]), aa[3], nx24),
+        aa[4],
+        nx23,
+    );
+    let nx2_c3 = mac(
+        mac(mac(mac(multiply_add(aa[0], bb[3], 0, 0), aa[1], bb[2]), aa[2], bb[1]), aa[3], bb[0]),
+        aa[4],
+        nx24,
+    );
+    let nx2_c4 = mac(
+        mac(mac(mac(multiply_add(aa[0], bb[4], 0, 0), aa[1], bb[3]), aa[2], bb[2]), aa[3], bb[1]),
+        aa[4],
+        bb[0],
+    );
+    let nx2 = carry_columns(nx2_c0, nx2_c1, nx2_c2, nx2_c3, nx2_c4);
+    let e_a24 = fe_mul_small(e, 121665);
+    let aa_e_a24 = fe_add(aa, e_a24);
+    let nz21 = aa_e_a24[1] *% 19;
+    let nz22 = aa_e_a24[2] *% 19;
+    let nz23 = aa_e_a24[3] *% 19;
+    let nz24 = aa_e_a24[4] *% 19;
+    let nz2_c0 = mac(
+        mac(mac(mac(multiply_add(e[0], aa_e_a24[0], 0, 0), e[1], nz24), e[2], nz23), e[3], nz22),
+        e[4],
+        nz21,
+    );
+    let nz2_c1 = mac(
+        mac(
+            mac(mac(multiply_add(e[0], aa_e_a24[1], 0, 0), e[1], aa_e_a24[0]), e[2], nz24),
+            e[3],
+            nz23,
+        ),
+        e[4],
+        nz22,
+    );
+    let nz2_c2 = mac(
+        mac(
+            mac(mac(multiply_add(e[0], aa_e_a24[2], 0, 0), e[1], aa_e_a24[1]), e[2], aa_e_a24[0]),
+            e[3],
+            nz24,
+        ),
+        e[4],
+        nz23,
+    );
+    let nz2_c3 = mac(
+        mac(
+            mac(mac(multiply_add(e[0], aa_e_a24[3], 0, 0), e[1], aa_e_a24[2]), e[2], aa_e_a24[1]),
+            e[3],
+            aa_e_a24[0],
+        ),
+        e[4],
+        nz24,
+    );
+    let nz2_c4 = mac(
+        mac(
+            mac(mac(multiply_add(e[0], aa_e_a24[4], 0, 0), e[1], aa_e_a24[3]), e[2], aa_e_a24[2]),
+            e[3],
+            aa_e_a24[1],
+        ),
+        e[4],
+        aa_e_a24[0],
+    );
+    let nz2 = carry_columns(nz2_c0, nz2_c1, nz2_c2, nz2_c3, nz2_c4);
+    Ladder { x2: nx2, z2: nz2, x3: nx3, z3: nz3 }
+}
+
+// END fused point steps
 
 fn is_identity(p: Projective) -> bool {
     fe_is_zero(p.x) && fe_eq(p.y, p.z)
@@ -489,9 +2436,9 @@ fn same(a: Point, b: Point) -> bool {
 }
 
 fn small_order(p: Point) -> bool {
-    let twice = to_projective(double(projective(p)));
-    let four = to_projective(double(twice));
-    is_identity(to_projective(double(four)))
+    let twice = double_projective(projective(p));
+    let four = double_projective(twice);
+    is_identity(double_projective(four))
 }
 
 fn compress(p: Projective) -> [u8; 32] {
@@ -720,6 +2667,23 @@ fn affine_at(table: &[u64], index: usize) -> Affine {
     }
 }
 
+// The entry for a nonzero odd NAF digit d: [d]P from the multiples P, 3P, ...
+fn signed_niels(table: &[u64; 160], d: i8) -> Niels {
+    if d > 0 {
+        niels_at(&table, (d as usize) / 2)
+    } else {
+        neg_niels(niels_at(&table, ((-d) as usize) / 2))
+    }
+}
+
+fn signed_affine(table: &[u64], d: i8) -> Affine {
+    if d > 0 {
+        affine_at(&table, (d as usize) / 2)
+    } else {
+        neg_affine(affine_at(&table, ((-d) as usize) / 2))
+    }
+}
+
 // Public inputs only: [k]A + [s]B for scalars below 2^255, by interleaved
 // width-5 wNAF on A (odd multiples up to 15A) and width-8 wNAF on B (a
 // precomputed table of odd multiples up to 127B), sharing all doublings.
@@ -728,7 +2692,7 @@ fn double_scalar_base(k: &[u8; 32], a: Point, s: &[u8; 32]) -> Projective {
     let b_naf = wnaf(&s, 8);
     let odd = BASE_ODD;
     let mut table = [0u64; 160];
-    let a2 = to_extended(double(projective(a)));
+    let a2 = double_extended(projective(a));
     let mut current = a;
     let mut i: usize = 0;
     while i < 8
@@ -736,7 +2700,7 @@ fn double_scalar_base(k: &[u8; 32], a: Point, s: &[u8; 32]) -> Projective {
     {
         let n = to_niels(current);
         store_niels(&mut table, i, n);
-        current = to_extended(add_niels(a2, n));
+        current = niels_extended(a2, n);
         i += 1;
     }
     let mut top: usize = 256;
@@ -751,20 +2715,24 @@ fn double_scalar_base(k: &[u8; 32], a: Point, s: &[u8; 32]) -> Projective {
         decreases i
     {
         i -= 1;
-        let mut t = double(r);
         let da = a_naf[i];
-        if da > 0 {
-            t = add_niels(to_extended(t), niels_at(&table, (da as usize) / 2));
-        } else if da < 0 {
-            t = sub_niels(to_extended(t), niels_at(&table, ((-da) as usize) / 2));
-        }
         let db = b_naf[i];
-        if db > 0 {
-            t = add_affine(to_extended(t), affine_at(&odd, (db as usize) / 2));
-        } else if db < 0 {
-            t = sub_affine(to_extended(t), affine_at(&odd, ((-db) as usize) / 2));
+        if da == 0 && db == 0 {
+            r = double_projective(r);
+        } else {
+            let mut t = double_extended(r);
+            if da != 0 {
+                let n = signed_niels(&table, da);
+                if db == 0 {
+                    r = niels_projective(t, n);
+                } else {
+                    t = niels_extended(t, n);
+                }
+            }
+            if db != 0 {
+                r = affine_projective(t, signed_affine(&odd, db));
+            }
         }
-        r = to_projective(t);
     }
     r
 }
@@ -773,7 +2741,7 @@ fn double_scalar_base(k: &[u8; 32], a: Point, s: &[u8; 32]) -> Projective {
 fn scalar_mul_vartime(k: &[u8; 32], p: Point) -> Projective {
     let naf = wnaf(&k, 5);
     let mut table = [0u64; 160];
-    let p2 = to_extended(double(projective(p)));
+    let p2 = double_extended(projective(p));
     let mut current = p;
     let mut i: usize = 0;
     while i < 8
@@ -781,7 +2749,7 @@ fn scalar_mul_vartime(k: &[u8; 32], p: Point) -> Projective {
     {
         let n = to_niels(current);
         store_niels(&mut table, i, n);
-        current = to_extended(add_niels(p2, n));
+        current = niels_extended(p2, n);
         i += 1;
     }
     let mut r = Projective { x: ZERO, y: ONE, z: ONE };
@@ -790,14 +2758,12 @@ fn scalar_mul_vartime(k: &[u8; 32], p: Point) -> Projective {
         decreases i
     {
         i -= 1;
-        let mut t = double(r);
         let d = naf[i];
-        if d > 0 {
-            t = add_niels(to_extended(t), niels_at(&table, (d as usize) / 2));
-        } else if d < 0 {
-            t = sub_niels(to_extended(t), niels_at(&table, ((-d) as usize) / 2));
+        if d == 0 {
+            r = double_projective(r);
+        } else {
+            r = niels_projective(double_extended(r), signed_niels(&table, d));
         }
-        r = to_projective(t);
     }
     r
 }
@@ -853,8 +2819,10 @@ fn radix16(scalar: &[u8; 32]) -> [i8; 64] {
 }
 
 // digit * 256^row * B for a digit in [-8, 8]. Every word of the row is read
-// and masked, so the memory access pattern does not depend on the digit.
-fn select_base(table: &[u64], row: usize, digit: i8) -> Affine {
+// and masked, so the memory access pattern does not depend on the digit. The
+// fixed table length and the row bound let the back end drop the per-word
+// bounds checks.
+fn select_base(table: &[u64; 3840], row: usize, digit: i8) -> Affine {
     let d = digit as i64;
     let negative = (d >> 63) as% u64;
     let magnitude = ((d as% u64) ^ negative) -% negative;
@@ -874,10 +2842,10 @@ fn select_base(table: &[u64], row: usize, digit: i8) -> Affine {
     let mut t2: u64 = 0;
     let mut t3: u64 = 0;
     let mut t4: u64 = 0;
-    let start = 120 * row;
-    if start + 120 > table.len() {
+    if row >= 32 {
         return Affine { plus: ONE, minus: ONE, xy2d: ZERO };
     }
+    let start = 120 * row;
     let mut j: usize = 0;
     while j < 8
         decreases 8 - j
@@ -913,28 +2881,65 @@ fn select_base(table: &[u64], row: usize, digit: i8) -> Affine {
 
 // [s]B for a secret scalar below 2^255: 64 mixed additions and 4 doublings.
 // The caller binds BASE_RADIX16 once and lends it.
-fn mul_base(table: &[u64], scalar: &[u8; 32]) -> Point {
+fn mul_base(table: &[u64; 3840], scalar: &[u8; 32]) -> Point {
     let e = radix16(&scalar);
     let mut h = identity();
     let mut i: usize = 1;
     while i < 64
         decreases 64 - i
     {
-        h = to_extended(add_affine(h, select_base(&table, i / 2, e[i])));
+        h = affine_extended(h, select_base(&table, i / 2, e[i]));
         i += 2;
     }
-    let p2 = to_projective(double(projective(h)));
-    let p4 = to_projective(double(p2));
-    let p8 = to_projective(double(p4));
-    h = to_extended(double(p8));
+    let p2 = double_projective(projective(h));
+    let p4 = double_projective(p2);
+    let p8 = double_projective(p4);
+    h = double_extended(p8);
     i = 0;
     while i < 64
         decreases 64 - i
     {
-        h = to_extended(add_affine(h, select_base(&table, i / 2, e[i])));
+        h = affine_extended(h, select_base(&table, i / 2, e[i]));
         i += 2;
     }
     h
+}
+
+// [a]B and [b]B by the schedule of mul_base, the two chains interleaved so
+// that their independent products overlap. Splitting each scalar into odd and
+// even chains (four in all, or two in mul_base) measured no faster.
+fn mul_base_pair(table: &[u64; 3840], a: &[u8; 32], b: &[u8; 32]) -> FixedPair {
+    let ea = radix16(&a);
+    let eb = radix16(&b);
+    let mut g = identity();
+    let mut h = identity();
+    let mut i: usize = 1;
+    while i < 64
+        decreases 64 - i
+    {
+        g = affine_extended(g, select_base(&table, i / 2, ea[i]));
+        h = affine_extended(h, select_base(&table, i / 2, eb[i]));
+        i += 2;
+    }
+    let g8 = double_projective(double_projective(double_projective(projective(g))));
+    let h8 = double_projective(double_projective(double_projective(projective(h))));
+    g = double_extended(g8);
+    h = double_extended(h8);
+    i = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        g = affine_extended(g, select_base(&table, i / 2, ea[i]));
+        h = affine_extended(h, select_base(&table, i / 2, eb[i]));
+        i += 2;
+    }
+    FixedPair { first: g, second: h }
+}
+
+#[derive(Copy)]
+struct FixedPair {
+    first: Point,
+    second: Point,
 }
 
 // Scalars modulo L in signed 21-bit digits (SUPERCOP ref10 sc_reduce).
@@ -1130,8 +3135,9 @@ pub fn basepoint_bytes_pair(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
     let table = BASE_RADIX16;
     let a = reduced_scalar(&first);
     let b = reduced_scalar(&second);
-    let p = mul_base(&table, &a);
-    let q = mul_base(&table, &b);
+    let both = mul_base_pair(&table, &a, &b);
+    let p = both.first;
+    let q = both.second;
     // Montgomery's trick: one inversion serves both Z coordinates, which are
     // nonzero for every point in extended coordinates.
     let inverse = invert(fe_mul(p.z, q.z));
@@ -1210,6 +3216,14 @@ pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[
     fe_eq(q.x, fe_mul(nonce.x, q.z)) && fe_eq(q.y, fe_mul(nonce.y, q.z))
 }
 
+#[derive(Copy)]
+struct Ladder {
+    x2: Fe,
+    z2: Fe,
+    x3: Fe,
+    z3: Fe,
+}
+
 // RFC 7748 section 5. Loop bounds and indices depend only on the public bit
 // position; both swaps use masks.
 pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32] {
@@ -1235,19 +3249,11 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 
         let sx3 = select_fe(x3, x2, mask);
         let sz2 = select_fe(z2, z3, mask);
         let sz3 = select_fe(z3, z2, mask);
-        let a = fe_add(sx2, sz2);
-        let aa = fe_sq(a);
-        let b = fe_sub(sx2, sz2);
-        let bb = fe_sq(b);
-        let e = fe_sub(aa, bb);
-        let c = fe_add(sx3, sz3);
-        let d = fe_sub(sx3, sz3);
-        let da = fe_mul(d, a);
-        let cb = fe_mul(c, b);
-        x3 = fe_sq(fe_add(da, cb));
-        z3 = fe_mul(u, fe_sq(fe_sub(da, cb)));
-        x2 = fe_mul(aa, bb);
-        z2 = fe_mul(e, fe_add(aa, fe_mul_small(e, 121665)));
+        let next = ladder_step(sx2, sz2, sx3, sz3, u);
+        x2 = next.x2;
+        z2 = next.z2;
+        x3 = next.x3;
+        z3 = next.z3;
     }
     // The last bit is clamped to zero, so RFC 7748's final swap is the identity.
     fe_to_bytes(fe_mul(x2, invert(z2)))
@@ -1549,7 +3555,7 @@ fn niels_in(table: &[u64], index: usize) -> Niels {
 
 // Odd multiples P, 3P, ..., 15P as Niels points at indices 8 slot .. 8 slot + 7.
 fn store_odd_multiples(table: &mut [u64], slot: usize, p: Point) {
-    let p2 = to_extended(double(projective(p)));
+    let p2 = double_extended(projective(p));
     let mut current = p;
     let mut i: usize = 0;
     while i < 8
@@ -1558,7 +3564,7 @@ fn store_odd_multiples(table: &mut [u64], slot: usize, p: Point) {
         let n = to_niels(current);
         put_niels(&mut table, 8 * slot + i, n);
         if i < 7 {
-            current = to_extended(add_niels(p2, n));
+            current = niels_extended(p2, n);
         }
         i += 1;
     }
@@ -1610,26 +3616,37 @@ fn straus_sum(m: usize, tables: &[u64], nafs: &[i8], b_naf: &[i8; 256]) -> Point
         decreases i
     {
         i -= 1;
-        let mut t = double(r);
+        let db = b_naf[i];
+        let mut any = db != 0;
         let mut j: usize = 0;
-        while j < m
+        while j < m && !any
             decreases m - j
         {
-            let d = nafs[256 * j + i];
-            if d > 0 {
-                t = add_niels(to_extended(t), niels_in(&tables, 8 * j + (d as usize) / 2));
-            } else if d < 0 {
-                t = sub_niels(to_extended(t), niels_in(&tables, 8 * j + ((-d) as usize) / 2));
-            }
+            any = nafs[256 * j + i] != 0;
             j += 1;
         }
-        let db = b_naf[i];
-        if db > 0 {
-            t = add_affine(to_extended(t), affine_at(&odd, (db as usize) / 2));
-        } else if db < 0 {
-            t = sub_affine(to_extended(t), affine_at(&odd, ((-db) as usize) / 2));
+        if !any {
+            r = double_projective(r);
+        } else {
+            let mut t = double_extended(r);
+            j = 0;
+            while j < m
+                decreases m - j
+            {
+                let d = nafs[256 * j + i];
+                if d > 0 {
+                    t = niels_extended(t, niels_in(&tables, 8 * j + (d as usize) / 2));
+                } else if d < 0 {
+                    let n = niels_in(&tables, 8 * j + ((-d) as usize) / 2);
+                    t = niels_extended(t, neg_niels(n));
+                }
+                j += 1;
+            }
+            if db != 0 {
+                t = affine_extended(t, signed_affine(&odd, db));
+            }
+            r = projective(t);
         }
-        r = to_projective(t);
     }
     extend(r)
 }
@@ -1676,10 +3693,10 @@ fn double_n(p: Point, n: u32) -> Point {
     while i < n
         decreases n - i
     {
-        r = to_projective(double(r));
+        r = double_projective(r);
         i += 1;
     }
-    to_extended(double(r))
+    double_extended(r)
 }
 
 // Pippenger's bucket method over m affine Niels points and scalars below 2^253,
@@ -1739,8 +3756,8 @@ fn pippenger_sum(
                         filled[slot] = 1;
                     } else {
                         let acc = get_point(&buckets, 20 * slot);
-                        let next = if negative { sub_affine(acc, a) } else { add_affine(acc, a) };
-                        put_point(&mut buckets, 20 * slot, to_extended(next));
+                        let q = if negative { neg_affine(a) } else { a };
+                        put_point(&mut buckets, 20 * slot, affine_extended(acc, q));
                     }
                 }
             } else {
@@ -2476,6 +4493,64 @@ fn field_boundaries() {
 }
 
 #[test]
+fn fused_steps_match_composed_formulas() {
+    let odd = BASE_ODD;
+    let p = add(base_point(), base_point());
+    let q = add(p, base_point());
+    let n = to_niels(p);
+    let a = affine_at(&odd, 3);
+    let r = projective(q);
+    let dp = double_projective(r);
+    let dp_composed = to_projective(double(r));
+    let de = double_extended(r);
+    let de_composed = to_extended(double(r));
+    let np = niels_projective(q, n);
+    let np_composed = to_projective(add_niels(q, n));
+    let ne = niels_extended(q, n);
+    let ne_composed = to_extended(add_niels(q, n));
+    let ap = affine_projective(q, a);
+    let ap_composed = to_projective(add_affine(q, a));
+    let ae = affine_extended(q, a);
+    let ae_composed = to_extended(add_affine(q, a));
+    assert dp.x == dp_composed.x && dp.y == dp_composed.y && dp.z == dp_composed.z;
+    assert de.x == de_composed.x && de.y == de_composed.y && de.z == de_composed.z;
+    assert de.t == de_composed.t;
+    assert np.x == np_composed.x && np.y == np_composed.y && np.z == np_composed.z;
+    assert ne.x == ne_composed.x && ne.y == ne_composed.y && ne.z == ne_composed.z;
+    assert ne.t == ne_composed.t;
+    assert ap.x == ap_composed.x && ap.y == ap_composed.y && ap.z == ap_composed.z;
+    assert ae.x == ae_composed.x && ae.y == ae_composed.y && ae.z == ae_composed.z;
+    assert ae.t == ae_composed.t;
+    let minus = add(q, negate(p));
+    let via_niels = niels_extended(q, neg_niels(n));
+    let via_affine = affine_extended(q, neg_affine(a));
+    let three = affine_extended(identity(), a);
+    let check = add(add(q, negate(three)), three);
+    let by_niels = same(minus, via_niels);
+    let by_affine = same(add(via_affine, three), q);
+    let round_trip = same(check, q);
+    assert by_niels && by_affine && round_trip;
+    let x2 = q.x;
+    let z2 = q.y;
+    let x3 = q.z;
+    let z3 = q.t;
+    let u = BASE_Y;
+    let step = ladder_step(x2, z2, x3, z3, u);
+    let a_sum = fe_add(x2, z2);
+    let aa = fe_sq(a_sum);
+    let b_difference = fe_sub(x2, z2);
+    let bb = fe_sq(b_difference);
+    let e = fe_sub(aa, bb);
+    let da = fe_mul(fe_sub(x3, z3), a_sum);
+    let cb = fe_mul(fe_add(x3, z3), b_difference);
+    let new_x3 = fe_sq(fe_add(da, cb));
+    let new_z3 = fe_mul(u, fe_sq(fe_sub(da, cb)));
+    let new_x2 = fe_mul(aa, bb);
+    let new_z2 = fe_mul(e, fe_add(aa, fe_mul_small(e, 121665)));
+    assert step.x2 == new_x2 && step.z2 == new_z2 && step.x3 == new_x3 && step.z3 == new_z3;
+}
+
+#[test]
 fn point_group_and_small_order() {
     let base = base_point();
     let opposite = negate(base);
@@ -2578,6 +4653,23 @@ fn secret_scalar_operations_on_group_boundaries() {
     assert unity == one && expected == base && from_one == base && from_order == one;
     let value = scalar_mul_add(&order, &order, &two);
     assert value == two;
+}
+
+fn inverse_agrees(a: Fe) -> bool {
+    let t = pow22501(a);
+    let fermat = fe_canonical(fe_mul(square_n(t.first, 5), t.second));
+    invert(a) == fermat
+}
+
+#[test]
+fn divsteps_inverse_matches_fermat() {
+    let small = inverse_agrees(ZERO) && inverse_agrees(ONE) && inverse_agrees(TWO);
+    let named = inverse_agrees(fe_neg(ONE)) && inverse_agrees(D) && inverse_agrees(BASE_X);
+    let unreduced = inverse_agrees([MASK, MASK, MASK, MASK, MASK]);
+    let below_p = inverse_agrees([MASK - 19, MASK, MASK, MASK, MASK]);
+    let p_itself = inverse_agrees([MASK - 18, MASK, MASK, MASK, MASK]);
+    let mixed = inverse_agrees([123456789, 0, 0, 0, 1 << 50]);
+    assert small && named && unreduced && below_p && p_itself && mixed;
 }
 
 #[test]
