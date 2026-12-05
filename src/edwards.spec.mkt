@@ -6,6 +6,11 @@ pub fn is_prime_order_key(key: &[u8; 32]) -> bool;
 /// For Iroha admission, also call is_prime_order_key on the signer.
 pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool;
 
+/// Iroha signature verification against a prime-order key: the result equals
+/// is_prime_order_key(key) && verify_equation(key, r, s, challenge). The key is
+/// admitted once; R is compared by its canonical encoding, so it is never decoded.
+pub fn verify_prime_order(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool;
+
 /// Return the canonical compressed encoding of a fixed-base scalar product.
 pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32];
 

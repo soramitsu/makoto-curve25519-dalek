@@ -44,6 +44,10 @@ fn main() -> u8
         }
         let admitted = edwards::is_prime_order_key(&key);
         let equation = edwards::verify_equation(&key, &r, &s, &h);
+        let combined = edwards::verify_prime_order(&key, &r, &s, &h);
+        if combined != (admitted && equation) {
+            return 4;
+        }
         print_uint(if admitted { 1 } else { 0 });
         print_uint(if equation { 1 } else { 0 });
         println();
