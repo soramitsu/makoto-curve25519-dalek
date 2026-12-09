@@ -62,11 +62,86 @@ def vectors(differential):
     for i, h in enumerate(challenges):
         yield row(f"wide challenge {i}", BASE, BASE, (1 + h) % L, h, "11")
         yield row(f"wrong scalar {i}", BASE, BASE, (2 + h) % L, h, "10")
+    yield from torsion_vectors(row)
+
+
+# Affine Edwards arithmetic for the expected key verdicts below.
+D = (-121665 * pow(121666, -1, P)) % P
+IDENTITY = (0, 1)
+
+
+def add(a, b):
+    (x1, y1), (x2, y2) = a, b
+    t = D * x1 * x2 * y1 * y2 % P
+    return ((x1 * y2 + y1 * x2) * pow(1 + t, -1, P) % P, (y1 * y2 + x1 * x2) * pow(1 - t, -1, P) % P)
+
+
+def multiple(k, a):
+    out = IDENTITY
+    while k:
+        if k & 1:
+            out = add(out, a)
+        a, k = add(a, a), k >> 1
+    return out
+
+
+def decompress(encoded, canonical):
+    y, sign = encoded & (SIGN - 1), encoded >> 255
+    if canonical and y >= P:
+        return None
+    y %= P
+    x2 = (y * y - 1) * pow(D * y * y + 1, -1, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if x * x % P != x2:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    if x * x % P != x2 or (canonical and x == 0 and sign):
+        return None
+    return ((P - x) % P if x & 1 != sign else x, y)
+
+
+def compress(a):
+    return a[1] | ((a[0] & 1) << 255)
+
+
+def expected_key(encoded):
+    """Admission of the key, then the equation [1]B - [0]A = B with R = B."""
+    point = decompress(encoded, True)
+    admitted = point is not None and point != IDENTITY and multiple(L, point) == IDENTITY
+    loose = decompress(encoded, False)
+    equation = loose is not None and multiple(8, loose) != IDENTITY
+    return f"{int(admitted)}{int(equation)}"
+
+
+def torsion_vectors(row):
+    """Prime-order points with each of the eight torsion components under both signs of x,
+    the torsion points themselves, and encodings on both sides of y = p."""
+    base = decompress(BASE, True)
+    eighth = next(t for t in (multiple(L, decompress(y, True)) for y in range(2, 100)
+                              if decompress(y, True) is not None) if multiple(4, t) != IDENTITY)
+    point = base
+    for step in range(6):
+        for k in range(8):
+            encoded = compress(add(point, multiple(k, eighth)))
+            for sign in (0, SIGN):
+                key = encoded ^ sign
+                yield row(f"coset {step} torsion {k} sign {sign >> 255}", key, BASE, 1, 0, expected_key(key))
+        point = add(add(point, point), base)
+    for offset in range(41):
+        for sign in (0, SIGN):
+            key = (SIGN - 1 - offset) | sign
+            yield row(f"y = 2^255 - {offset + 1}, sign {sign >> 255}", key, BASE, 1, 0, expected_key(key))
+    for low in range(9):
+        for sign in (0, SIGN):
+            yield row(f"y = {low}, sign {sign >> 255}", low | sign, BASE, 1, 0, expected_key(low | sign))
 
 
 def run(command, cases):
-    payload = bytes([len(cases)]) + b"".join(data for _, data, _ in cases)
-    output = subprocess.check_output(command, cwd=HERE, input=payload).decode("ascii").splitlines()
+    # The consumer reads one count byte per batch.
+    output = []
+    for at in range(0, len(cases), 255):
+        batch = cases[at : at + 255]
+        payload = bytes([len(batch)]) + b"".join(data for _, data, _ in batch)
+        output += subprocess.check_output(command, cwd=HERE, input=payload).decode("ascii").splitlines()
     if len(output) != len(cases) or any(x not in {"00", "01", "10", "11"} for x in output):
         raise SystemExit(f"Malformed result from {command}")
     return output

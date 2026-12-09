@@ -596,19 +596,143 @@ fn linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
     sum
 }
 
+// Montgomery constants of the curve isogenous to Edwards25519: A = 2(a + d) and
+// a - d, where a = -1, and the root of 2(A^2 - 4B) with B = (a - d)^2.
+const A_MINUS_D: Field = [
+    10913609,
+    19697019,
+    15372610,
+    26605041,
+    66994134,
+    8787815,
+    6275908,
+    3247719,
+    18696448,
+    12055116,
+];
+const MONTGOMERY_A: Field = [
+    45281623,
+    27714825,
+    36363642,
+    13898781,
+    229458,
+    15978800,
+    54557047,
+    27058993,
+    29715967,
+    9444199,
+];
+const SQRT_TWICE_B_PRIME: Field = [
+    65749068,
+    30388773,
+    8463187,
+    24638151,
+    57866531,
+    8801165,
+    64221744,
+    14417305,
+    28934311,
+    6371549,
+];
+
+#[derive(Copy)]
+struct Root {
+    value: Field,
+    square: bool,
+}
+
+// For a nonsquare z the same exponentiation yields a root of 2z, because
+// (1 -+ i)^2 = -+2i where i^2 = -1 and r^2 = +-iz. The flag marks a square z.
+fn root_or_twice(z: Field) -> Root {
+    let r = product(sqrt_power(z), z);
+    let square = product(r, r);
+    if square == z {
+        return Root { value: r, square: true };
+    }
+    let ri = product(r, SQRT_MINUS_ONE);
+    if square == minus(ZERO, z) {
+        return Root { value: ri, square: true };
+    }
+    if square == product(SQRT_MINUS_ONE, z) {
+        return Root { value: minus(r, ri), square: false };
+    }
+    Root { value: plus(r, ri), square: false }
+}
+
+// Canonical y below p, and no sign bit on x = 0 (y = 1 or y = -1). For a
+// decodable point this equals the compression round trip.
+fn canonical_y(encoded: &[u8; 32]) -> Option<Field> {
+    let raw = y_limbs(&encoded);
+    let y = normalize(raw);
+    if y != raw {
+        return None;
+    }
+    if (encoded[31] >> 7) == 1 && (y == ONE || y == minus(ZERO, ONE)) {
+        return None;
+    }
+    Some(y)
+}
+
+// The Divide-and-Pair subgroup test of Dai, El Housni, Koshelev and Reijnders
+// (eprint 2026/749) on a compressed y, as Iroha's strict_point::is_strict_encoding
+// applies it. The sign of x negates the point and cannot change the verdict.
+// A point is in the prime-order subgroup exactly when it has a half (both
+// 2-isogeny inversions have rational roots) and that half is divisible by
+// four, which holds exactly when its reduced Tate pairing value is a fourth power.
 pub fn is_prime_order_key(key: &[u8; 32]) -> bool {
-    let point = match decode(&key, true) {
-        Some(p) => p,
+    let canonical = canonical_y(&key);
+    let y = match canonical {
+        Some(v) => v,
         None => {
             return false;
         }
     };
-    if same(point, identity()) {
+    let y2 = product(y, y);
+    let delta = minus(ONE, y2);
+    let denominator = plus(ONE, product(D, y2));
+    // Excludes x = 0 (the identity and the point of order two) and y = 0 (order four).
+    if delta == ZERO || y == ZERO {
         return false;
     }
-    let zero = [0u8; 32];
-    let order = ORDER;
-    same(linear(&zero, &order, point), identity())
+    // Montgomery coordinates scaled by e = 1 - y: u = (a - d)(1 - y^2) and w = 2e/x.
+    // The roots 2 sqrt(u) and 4e sqrt(-(a - d)(1 + d y^2)) invert the first 2-isogeny
+    // and also prove that x exists. Points of exact order eight have no rational half.
+    let mut e = minus(ONE, y);
+    let u = product(A_MINUS_D, delta);
+    let first = root_or_twice(u);
+    if !first.square {
+        return false;
+    }
+    let second = root_or_twice(product(minus(ZERO, A_MINUS_D), denominator));
+    if !second.square {
+        return false;
+    }
+    let mut wp = plus(first.value, first.value);
+    let mut e2 = product(e, e);
+    let twice_e = plus(e, e);
+    let twice_u = plus(u, u);
+    let up = minus(
+        plus(twice_u, product(MONTGOMERY_A, e2)),
+        product(plus(twice_e, twice_e), second.value),
+    );
+    // Invert the second 2-isogeny. For a nonsquare up, use the isomorphic model
+    // scaled by sqrt(2 up) and the other preimage, with negative w.
+    let third = root_or_twice(up);
+    let mut v = third.value;
+    if !third.square {
+        wp = product(wp, third.value);
+        v = product(SQRT_TWICE_B_PRIME, e2);
+        e = product(e, third.value);
+        e2 = product(e, e);
+    }
+    let twice_half_u = minus(minus(product(v, v), product(MONTGOMERY_A, e2)), product(v, wp));
+    let half_w = if third.square { v } else { minus(ZERO, v) };
+    // The Miller value f = half_u (half_w + 2ie)^2 is a fourth power exactly when
+    // f^((p - 1) / 4) = 1. For 2f the power is 2^((p - 1) / 4) = i instead.
+    let paired = plus(half_w, product(SQRT_MINUS_ONE, plus(e, e)));
+    let twice_f = product(twice_half_u, product(paired, paired));
+    let power = sqrt_power(twice_f);
+    product(product(power, power), twice_f) == SQRT_MINUS_ONE
 }
 
 pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool {
@@ -755,4 +879,74 @@ fn montgomery_field_encoding_and_zero_inverse() {
     let one = encode_field(ONE);
     let zero = invert(ZERO);
     assert ignored == ZERO && zero == ZERO && one[0] == 1 && one[31] == 0;
+}
+
+#[test]
+fn quartic_test_refuses_each_kind_of_torsion() {
+    // T is the point of order eight dalek lists first after the identity, and 2T has order
+    // four. The conformance consumer covers every torsion component of several keys.
+    let mut torsion = [0u8; 32];
+    let generator = b"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a";
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        let high = generator[2 * i];
+        let low = generator[2 * i + 1];
+        let h = if high >= 97 { high - 87 } else { high - 48 };
+        let l = if low >= 97 { low - 87 } else { low - 48 };
+        torsion[i] = h * 16 + l;
+        i += 1;
+    }
+    let decoded = decode(&torsion, true);
+    let eighth = match decoded {
+        Some(p) => p,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mixed = compress(add(BASE, eighth));
+    let fourth = compress(add(eighth, eighth));
+    let prime = compress(BASE);
+    let admitted = is_prime_order_key(&prime);
+    let small = is_prime_order_key(&torsion);
+    let coset = is_prime_order_key(&mixed);
+    let half = is_prime_order_key(&fourth);
+    assert admitted && !small && !coset && !half;
+}
+
+#[test]
+fn quartic_test_refuses_noncanonical_and_off_curve_encodings() {
+    let mut minus_one = [255u8; 32];
+    minus_one[0] = 236;
+    minus_one[31] = 127;
+    let mut negative_minus_one = minus_one;
+    negative_minus_one[31] = 255;
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    let mut negative_one = one;
+    negative_one[31] = 128;
+    let mut zero_y = [0u8; 32];
+    let mut negative_zero_y = zero_y;
+    negative_zero_y[31] = 128;
+    // y = p + 1 encodes y = 1 noncanonically; y = 2 is not on the curve.
+    let mut above = minus_one;
+    above[0] = 238;
+    let mut two = [0u8; 32];
+    two[0] = 2;
+    let mut base = [0x66u8; 32];
+    base[0] = 0x58;
+    let mut negative_base = base;
+    negative_base[31] = 0xe6;
+    let refused = !is_prime_order_key(&minus_one)
+        && !is_prime_order_key(&negative_minus_one)
+        && !is_prime_order_key(&one)
+        && !is_prime_order_key(&negative_one)
+        && !is_prime_order_key(&zero_y)
+        && !is_prime_order_key(&negative_zero_y)
+        && !is_prime_order_key(&above)
+        && !is_prime_order_key(&two);
+    let admitted = is_prime_order_key(&base) && is_prime_order_key(&negative_base);
+    assert refused && admitted;
 }

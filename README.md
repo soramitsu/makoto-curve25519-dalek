@@ -7,7 +7,12 @@ This [Apache-2.0](LICENSE) Kamotsu library implements Edwards25519 point and sca
 - `basepoint_bytes` returns the compressed point for a little-endian scalar. It uses a fixed 256-round schedule, complete point additions and mask-based selection. `reduce_scalar` and `scalar_mul_add` perform modular scalar arithmetic with fixed loop counts. The generated machine code has not undergone an independent timing audit.
 - The variable-time public-input predicate `is_prime_order_key(key)` checks that the bytes canonically encode a
   nonidentity point A with [L]A equal to the identity, where L is the
-  prime subgroup order.
+  prime subgroup order. It decides this without decompressing A or
+  multiplying by L: like Iroha's `strict_point::is_strict_encoding`, it
+  applies the Divide-and-Pair test of Dai, El Housni, Koshelev and
+  Reijnders (eprint 2026/749) to y, which costs four field
+  exponentiations. The conformance consumer compares it with [L]A,
+  computed independently, on every torsion component of several keys.
 - `verify_equation(key, r, s, challenge)` checks the group equation used by
   Dalek's strict single-signature verifier. It requires S below L, rejects
   small-order A and R, and checks that the canonical encoding of
@@ -43,8 +48,9 @@ python3 conformance/compare.py
 ```
 
 The unit tests exercise field and scalar boundaries, group operations and
-point decoding. The native consumer checks 100 known answers, including RFC
-8032 section 7.1 test 1, noncanonical encodings, mixed-order points and
+point decoding. The native consumer checks 296 known answers, including RFC
+8032 section 7.1 test 1, noncanonical encodings, every torsion component of
+prime-order keys under both signs of x, encodings on both sides of y = p and
 full-width challenge reductions. Most cases test arithmetic directly with
 constructed challenges. The last command uses Cargo and the pinned Rust
 reference to compare both predicates on those cases and 48 additional

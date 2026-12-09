@@ -1,4 +1,5 @@
-/// Iroha admission requires a canonical, nonidentity point of prime order.
+/// Iroha admission requires a canonical, nonidentity point of prime order. Decided by the
+/// quartic Divide-and-Pair test that Iroha's strict_point::is_strict_encoding applies.
 pub fn is_prime_order_key(key: &[u8; 32]) -> bool;
 
 /// Variable-time Ed25519 public verification equation used by Dalek verify_strict.
