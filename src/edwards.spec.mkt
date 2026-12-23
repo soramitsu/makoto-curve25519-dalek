@@ -1,20 +1,67 @@
+/// The 255-bit little-endian value of `b`, ignoring bit 255, is below p = 2^255 - 19:
+/// the canonical encodings of RFC 8032 section 5.1.2 and RFC 7748 section 5.
+pub spec fn canonical_encoding(b: [u8; 32]) -> bool {
+    !((b[31] == 127 || b[31] == 255) && b[0] >= 237 && b[1] == 255 && b[2] == 255 && b[3] == 255 && b[4] == 255 && b[5] == 255 && b[6] == 255 && b[7] == 255 && b[8] == 255 && b[9] == 255 && b[10] == 255 && b[11] == 255 && b[12] == 255 && b[13] == 255 && b[14] == 255 && b[15] == 255 && b[16] == 255 && b[17] == 255 && b[18] == 255 && b[19] == 255 && b[20] == 255 && b[21] == 255 && b[22] == 255 && b[23] == 255 && b[24] == 255 && b[25] == 255 && b[26] == 255 && b[27] == 255 && b[28] == 255 && b[29] == 255 && b[30] == 255)
+}
+
 /// Iroha admission requires a canonical, nonidentity point of prime order.
-pub fn is_prime_order_key(key: &[u8; 32]) -> bool;
+pub fn is_prime_order_key(key: &[u8; 32]) -> bool
+    ensures result ==> canonical_encoding(key);
 
 /// Variable-time Ed25519 public verification equation used by Dalek verify_strict.
 /// Supply the unreduced SHA-512 challenge over the exact encoded R, key and message.
 /// For Iroha admission, also call is_prime_order_key on the signer.
-pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool;
+pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool
+    ensures result ==> s[31] <= 16 && canonical_encoding(r);
 
 /// Return the canonical compressed encoding of a fixed-base scalar product.
-pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32];
+pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32]
+    ensures canonical_encoding(result);
 
 /// Reduce a little-endian 512-bit integer modulo the group order.
-pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32];
+pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32]
+    ensures result[31] < 32;
 
 /// Return the canonical scalar (a*b+c) modulo the group order.
-pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32];
+pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32]
+    ensures result[31] < 32;
 
 /// RFC 7748 Montgomery u-coordinate multiplication with scalar clamping.
 /// Accepts all 32-byte encodings, ignores u's high bit and reduces modulo p.
-pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32];
+pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32]
+    ensures result[31] < 128;
+
+/// Known answers: the base point, RFC 8032 section 7.1 test 1 and RFC 7748 section 5.2.
+const KAT_ONE: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const KAT_TWO: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const KAT_ORDER: [u8; 32] = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
+const KAT_BASE: [u8; 32] = [88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102];
+const KAT_KEY: [u8; 32] = [215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114, 243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26];
+const KAT_R: [u8; 32] = [229, 86, 67, 0, 195, 96, 172, 114, 144, 134, 226, 204, 128, 110, 130, 138, 132, 135, 127, 30, 184, 229, 217, 116, 216, 115, 224, 101, 34, 73, 1, 85];
+const KAT_S: [u8; 32] = [95, 184, 130, 21, 144, 163, 59, 172, 198, 30, 57, 112, 28, 249, 180, 107, 210, 91, 245, 240, 89, 91, 190, 36, 101, 81, 65, 67, 142, 122, 16, 11];
+const KAT_CHALLENGE: [u8; 64] = [39, 113, 6, 43, 107, 83, 111, 231, 255, 189, 218, 3, 32, 195, 130, 123, 3, 93, 241, 13, 40, 77, 243, 240, 130, 34, 240, 77, 188, 167, 164, 194, 14, 241, 91, 220, 152, 138, 34, 199, 32, 116, 17, 55, 124, 51, 242, 172, 9, 177, 232, 106, 4, 98, 52, 40, 55, 104, 238, 123, 160, 60, 14, 159];
+const KAT_X25519_SCALAR: [u8; 32] = [165, 70, 227, 107, 240, 82, 124, 157, 59, 22, 21, 75, 130, 70, 94, 221, 98, 20, 76, 10, 193, 252, 90, 24, 80, 106, 34, 68, 186, 68, 154, 196];
+const KAT_X25519_U: [u8; 32] = [230, 219, 104, 103, 88, 48, 48, 219, 53, 148, 193, 164, 36, 177, 95, 124, 114, 102, 36, 236, 38, 179, 53, 59, 16, 169, 3, 166, 208, 171, 28, 76];
+const KAT_X25519_OUT: [u8; 32] = [195, 218, 85, 55, 157, 233, 198, 144, 142, 148, 234, 77, 242, 141, 8, 79, 50, 236, 207, 3, 73, 28, 113, 247, 84, 180, 7, 85, 119, 162, 133, 82];
+/// p itself, the smallest non-canonical encoding, and the RFC 7748 coordinate with bit 255 set.
+const KAT_P: [u8; 32] = [237, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127];
+const KAT_X25519_U_HIGH: [u8; 32] = [230, 219, 104, 103, 88, 48, 48, 219, 53, 148, 193, 164, 36, 177, 95, 124, 114, 102, 36, 236, 38, 179, 53, 59, 16, 169, 3, 166, 208, 171, 28, 204];
+const KAT_REDUCED: [u8; 32] = [0, 15, 156, 68, 227, 17, 6, 164, 71, 147, 133, 104, 167, 27, 14, 208, 101, 190, 245, 23, 210, 115, 236, 206, 61, 154, 48, 124, 27, 65, 153, 3];
+
+example is_prime_order_key(KAT_BASE) == true;
+example is_prime_order_key([255u8; 32]) != true;
+example verify_equation(KAT_KEY, KAT_R, KAT_S, KAT_CHALLENGE) == true;
+example verify_equation(KAT_KEY, KAT_R, [255u8; 32], KAT_CHALLENGE) != true;
+example basepoint_bytes(KAT_ONE) == KAT_BASE;
+example basepoint_bytes(KAT_ONE) != [255u8; 32];
+example reduce_scalar([255u8; 64]) == KAT_REDUCED;
+example reduce_scalar([255u8; 64]) != [255u8; 32];
+example scalar_mul_add(KAT_ORDER, KAT_ORDER, KAT_TWO) == KAT_TWO;
+example scalar_mul_add(KAT_ORDER, KAT_ORDER, KAT_TWO) != [255u8; 32];
+example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U) == KAT_X25519_OUT;
+example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U) != [255u8; 32];
+example is_prime_order_key(KAT_P) != true;
+example verify_equation(KAT_P, KAT_P, KAT_ORDER, [0u8; 64]) == false;
+example basepoint_bytes([0u8; 32]) == KAT_ONE;
+example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U_HIGH) == KAT_X25519_OUT;
+example montgomery_mul_clamped(KAT_X25519_SCALAR, [0u8; 32]) == [0u8; 32];

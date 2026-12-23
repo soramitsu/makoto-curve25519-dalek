@@ -8,3 +8,12 @@ makoto = "0.1.0"
 
 [library]
 modules = ["edwards"]
+
+[verification]
+memory_safety = "required"
+arithmetic_safety = "required"
+functional_correctness = "required"
+concurrency_safety = "required"
+verified_dependencies = true
+verified_codegen = false
+allow_unproven_assumptions = false
