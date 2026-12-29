@@ -441,22 +441,22 @@ fn decode(encoded: &[u8; 32], canonical: bool) -> Option<Point> {
     if canonical && y != raw {
         return None;
     }
-    let yy = product(y, y);
+    let yy = v_product(y, y);
     let u = minus(yy, ONE);
-    let v = plus(product(D, yy), ONE);
+    let v = plus(v_product(D, yy), ONE);
     if v == ZERO {
         return None;
     }
-    let v2 = product(v, v);
-    let v3 = product(v2, v);
-    let v7 = product(product(v3, v3), v);
-    let mut x = product(product(u, v3), sqrt_power(product(u, v7)));
-    let check = product(v, product(x, x));
+    let v2 = v_product(v, v);
+    let v3 = v_product(v2, v);
+    let v7 = v_product(v_product(v3, v3), v);
+    let mut x = v_product(v_product(u, v3), v_sqrt_power(v_product(u, v7)));
+    let check = v_product(v, v_product(x, x));
     if check != u {
         if check != minus(ZERO, u) {
             return None;
         }
-        x = product(x, SQRT_MINUS_ONE);
+        x = v_product(x, SQRT_MINUS_ONE);
     }
     let sign = (encoded[31] >> 7) as u64;
     if canonical && x == ZERO && sign == 1 {
@@ -465,7 +465,7 @@ fn decode(encoded: &[u8; 32], canonical: bool) -> Option<Point> {
     if (x[0] & 1) != sign {
         x = minus(ZERO, x);
     }
-    Some(Point { x: x, y: y, z: ONE, t: product(x, y) })
+    Some(Point { x: x, y: y, z: ONE, t: v_product(x, y) })
 }
 
 fn identity() -> Point {
@@ -495,10 +495,11 @@ fn negate(a: Point) -> Point {
     Point { x: minus(ZERO, a.x), y: a.y, z: a.z, t: minus(ZERO, a.t) }
 }
 
+// Three complete doubles compute [8]P. Compare canonical X with
+// zero and canonical Y with Z, as in same(P, identity()).
 fn small_order(a: Point) -> bool {
-    let twice = add(a, a);
-    let four = add(twice, twice);
-    same(add(four, four), identity())
+    let p = v_double(v_double(v_double(v_pack_point(a))));
+    v_unpack(p.x) == ZERO && v_unpack(p.y) == v_unpack(p.z)
 }
 
 fn below_order(scalar: &[u8; 32]) -> bool
@@ -1061,6 +1062,420 @@ pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[
     if small_order(signer) || small_order(nonce) {
         return false;
     }
-    let k = reduce_scalar(&challenge);
-    same(linear(&s, &k, negate(signer)), nonce)
+    let k = v_reduce(&challenge);
+    same(v_linear(&s, &k, negate(signer)), nonce)
+}
+
+// Public verification only. The signing, X25519 and seed paths keep the
+// original implementation. Join pairs of 26/25-bit limbs in radix 2^51.
+type VerifyField = [u64; 5];
+const VMASK: u64 = 2251799813685247;
+
+fn v_pack(a: Field) -> VerifyField {
+    [
+        a[0] | (a[1] <<% 26),
+        a[2] | (a[3] <<% 26),
+        a[4] | (a[5] <<% 26),
+        a[6] | (a[7] <<% 26),
+        a[8] | (a[9] <<% 26),
+    ]
+}
+
+// Return to the existing canonical form at the representation boundary.
+fn v_unpack(a: VerifyField) -> Field {
+    normalize([
+        a[0] & MASK26, a[0] >> 26, a[1] & MASK26, a[1] >> 26,
+        a[2] & MASK26, a[2] >> 26, a[3] & MASK26, a[3] >> 26,
+        a[4] & MASK26, a[4] >> 26,
+    ])
+}
+
+fn v_pack_point(a: Point) -> VerifyPoint {
+    VerifyPoint { x: v_pack(a.x), y: v_pack(a.y), z: v_pack(a.z), t: v_pack(a.t) }
+}
+
+fn v_unpack_point(a: VerifyPoint) -> Point {
+    Point { x: v_unpack(a.x), y: v_unpack(a.y), z: v_unpack(a.z), t: v_unpack(a.t) }
+}
+
+// B = 2^51. Multiplication inputs stay below 7B per limb. Even the
+// largest coefficient is below 77 * 49 * B^2 < 2^114. The high carry
+// is below 246B, so folding by 19 fits u64. Only limb one retains a
+// small excess (< 2^13). These bounds are manual, not compiler claims.
+fn v_carry(a: u128, b: u128, c: u128, d: u128, e: u128) -> VerifyField {
+    let b1 = b +% (a >> 51);
+    let c1 = c +% (b1 >> 51);
+    let d1 = d +% (c1 >> 51);
+    let e1 = e +% (d1 >> 51);
+    let low = ((a as% u64) & VMASK) +% ((e1 >> 51) as% u64) *% 19;
+    [
+        low & VMASK, ((b1 as% u64) & VMASK) +% (low >> 51),
+        (c1 as% u64) & VMASK, (d1 as% u64) & VMASK, (e1 as% u64) & VMASK,
+    ]
+}
+
+fn v_mul(a: VerifyField, b: VerifyField) -> VerifyField {
+    let a0 = a[0] as u128;
+    let a1 = a[1] as u128;
+    let a2 = a[2] as u128;
+    let a3 = a[3] as u128;
+    let a4 = a[4] as u128;
+    let b0 = b[0] as u128;
+    let b1 = b[1] as u128;
+    let b2 = b[2] as u128;
+    let b3 = b[3] as u128;
+    let b4 = b[4] as u128;
+    let f1 = (b[1] *% 19) as u128;
+    let f2 = (b[2] *% 19) as u128;
+    let f3 = (b[3] *% 19) as u128;
+    let f4 = (b[4] *% 19) as u128;
+    v_carry(
+        a0 *% b0 +% a1 *% f4 +% a2 *% f3 +% a3 *% f2 +% a4 *% f1,
+        a0 *% b1 +% a1 *% b0 +% a2 *% f4 +% a3 *% f3 +% a4 *% f2,
+        a0 *% b2 +% a1 *% b1 +% a2 *% b0 +% a3 *% f4 +% a4 *% f3,
+        a0 *% b3 +% a1 *% b2 +% a2 *% b1 +% a3 *% b0 +% a4 *% f4,
+        a0 *% b4 +% a1 *% b3 +% a2 *% b2 +% a3 *% b1 +% a4 *% b0,
+    )
+}
+
+// The decoding boundary uses canonical Field values on both sides.
+fn v_product(a: Field, b: Field) -> Field {
+    v_unpack(v_mul(v_pack(a), v_pack(b)))
+}
+
+fn v_square(a: VerifyField) -> VerifyField {
+    let a0 = a[0] as u128;
+    let a1 = a[1] as u128;
+    let a2 = a[2] as u128;
+    let a3 = a[3] as u128;
+    let a4 = a[4] as u128;
+    let twice0 = (a[0] *% 2) as u128;
+    let twice1 = (a[1] *% 2) as u128;
+    let f3 = (a[3] *% 19) as u128;
+    let f4 = (a[4] *% 19) as u128;
+    let t3 = (a[3] *% 38) as u128;
+    let t4 = (a[4] *% 38) as u128;
+    v_carry(
+        a0 *% a0 +% a1 *% t4 +% a2 *% t3,
+        twice0 *% a1 +% a2 *% t4 +% a3 *% f3,
+        twice0 *% a2 +% a1 *% a1 +% a3 *% t4,
+        twice0 *% a3 +% twice1 *% a2 +% a4 *% f4,
+        twice0 *% a4 +% twice1 *% a3 +% a2 *% a2,
+    )
+}
+
+fn v_squares(a: VerifyField, n: usize) -> VerifyField {
+    let mut value = a;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        value = v_square(value);
+        i += 1;
+    }
+    value
+}
+
+// Same public decoding addition chain as sqrt_power.
+fn v_sqrt_power(input: Field) -> Field {
+    let z = v_pack(input);
+    let two = v_mul(v_square(z), z);
+    let four = v_mul(v_squares(two, 2), two);
+    let five = v_mul(v_square(four), z);
+    let ten = v_mul(v_squares(five, 5), five);
+    let twenty = v_mul(v_squares(ten, 10), ten);
+    let forty = v_mul(v_squares(twenty, 20), twenty);
+    let fifty = v_mul(v_squares(forty, 10), ten);
+    let hundred = v_mul(v_squares(fifty, 50), fifty);
+    let two_hundred = v_mul(v_squares(hundred, 100), hundred);
+    let two_fifty = v_mul(v_squares(two_hundred, 50), fifty);
+    v_unpack(v_mul(v_squares(two_fifty, 2), z))
+}
+
+// Sums and differences feed a product or square before further growth.
+// Subtract a product after adding 2p. For a sum or a difference use 4p.
+fn v_sum(a: VerifyField, b: VerifyField) -> VerifyField {
+    [a[0] +% b[0], a[1] +% b[1], a[2] +% b[2], a[3] +% b[3], a[4] +% b[4]]
+}
+
+fn v_diff(a: VerifyField, b: VerifyField, bias: u64) -> VerifyField {
+    [
+        (a[0] +% (VMASK -% 18) *% bias) -% b[0],
+        (a[1] +% VMASK *% bias) -% b[1],
+        (a[2] +% VMASK *% bias) -% b[2],
+        (a[3] +% VMASK *% bias) -% b[3],
+        (a[4] +% VMASK *% bias) -% b[4],
+    ]
+}
+
+// Complete extended Edwards addition, as in add. Coordinates are
+// products, so each output limb is again below B + 2^13.
+fn v_add(a: VerifyPoint, b: VerifyPoint) -> VerifyPoint {
+    let low = v_mul(v_diff(a.y, a.x, 2), v_diff(b.y, b.x, 2));
+    let high = v_mul(v_sum(a.y, a.x), v_sum(b.y, b.x));
+    let tt = v_mul(v_pack(TWICE_D), v_mul(a.t, b.t));
+    let zz = v_mul(a.z, b.z);
+    let twice = v_sum(zz, zz);
+    let e = v_diff(high, low, 2);
+    let f = v_diff(twice, tt, 2);
+    let g = v_sum(twice, tt);
+    let h = v_sum(high, low);
+    VerifyPoint { x: v_mul(e, f), y: v_mul(g, h), z: v_mul(f, g), t: v_mul(e, h) }
+}
+
+// Standard extended Edwards doubling for a = -1. The largest loose
+// operand, f, is below 2(B + 2^13) + 4B.
+fn v_double(a: VerifyPoint) -> VerifyPoint {
+    let xx = v_square(a.x);
+    let yy = v_square(a.y);
+    let zz = v_square(a.z);
+    let h = v_sum(xx, yy);
+    let g = v_diff(yy, xx, 2);
+    let e = v_diff(v_square(v_sum(a.x, a.y)), h, 4);
+    let f = v_diff(v_sum(zz, zz), g, 4);
+    VerifyPoint { x: v_mul(e, f), y: v_mul(g, h), z: v_mul(f, g), t: v_mul(e, h) }
+}
+
+// Fixed four-bit windows for the two public scalars. Build the tables
+// from the actual key for this request. No authorization state is retained.
+fn v_table(p: VerifyPoint) -> [VerifyPoint; 16] {
+    let mut table = [v_pack_point(identity()); 16];
+    table[1] = p;
+    let mut i: usize = 2;
+    while i < 16
+        invariant i >= 2 && i <= 16
+        decreases 16 - i
+    {
+        table[i] = v_add(table[i - 1], p);
+        i += 1;
+    }
+    table
+}
+
+fn v_linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
+    let fixed = v_table(v_pack_point(BASE));
+    let variable = v_table(v_pack_point(point));
+    let mut sum = v_pack_point(identity());
+    let mut pos: usize = 64;
+    while pos > 0
+        invariant pos <= 64
+        decreases pos
+    {
+        pos -= 1;
+        let shift: u32 = if pos % 2 == 0 { 0 } else { 4 };
+        let i = ((s[pos / 2] >> shift) as usize) % 16;
+        let j = ((k[pos / 2] >> shift) as usize) % 16;
+        sum = v_double(v_double(v_double(v_double(sum))));
+        if i != 0 {
+            sum = v_add(sum, fixed[i]);
+        }
+        if j != 0 {
+            sum = v_add(sum, variable[j]);
+        }
+    }
+    v_unpack_point(sum)
+}
+
+// The same bitwise long division as reduce_scalar, on four 64-bit words.
+// Only the public SHA-512 challenge uses these data-dependent selections.
+// Each step starts below ORDER. The shift fits 254 bits and the subtraction
+// is taken exactly when its final word did not borrow.
+fn v_reduce(wide: &[u8; 64]) -> [u8; 32] {
+    let order = ORDER;
+    let mut words = [0u64; 4];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        words[i / 8] = words[i / 8] | ((order[i] as u64) <<% ((i % 8) as u32 *% 8));
+        i += 1;
+    }
+    // The upper 248 bits form a value below ORDER, so the first
+    // 248 division steps would only copy those bits into the remainder.
+    let mut high = [0u64; 4];
+    i = 0;
+    while i < 31
+        invariant i <= 31
+        decreases 31 - i
+    {
+        high[i / 8] = high[i / 8] | ((wide[33 + i] as u64) <<% ((i % 8) as u32 *% 8));
+        i += 1;
+    }
+    let mut a = high[0];
+    let mut b = high[1];
+    let mut c = high[2];
+    let mut d = high[3];
+    let mut bit: usize = 264;
+    while bit > 0
+        invariant bit <= 512
+        decreases bit
+    {
+        bit -= 1;
+        d = (d <<% 1) | (c >> 63);
+        c = (c <<% 1) | (b >> 63);
+        b = (b <<% 1) | (a >> 63);
+        a = (a <<% 1) | (((wide[bit / 8] >> ((bit % 8) as u32)) & 1) as u64);
+        let t0 = (a as u128) -% (words[0] as u128);
+        let t1 = (b as u128) -% (words[1] as u128) -% (t0 >> 127);
+        let t2 = (c as u128) -% (words[2] as u128) -% (t1 >> 127);
+        let t3 = (d as u128) -% (words[3] as u128) -% (t2 >> 127);
+        if t3 >> 127 == 0 {
+            a = t0 as% u64;
+            b = t1 as% u64;
+            c = t2 as% u64;
+            d = t3 as% u64;
+        }
+    }
+    let values = [a, b, c, d];
+    let mut out = [0u8; 32];
+    i = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        out[i] = (values[i / 8] >> ((i % 8) as u32 *% 8)) as% u8;
+        i += 1;
+    }
+    out
+}
+
+// Precompute only the right-hand factors of the same complete addition.
+// Low and high are bounded by 3B + 2^13, the other limbs by B + 2^13.
+fn v_addend(p: VerifyPoint) -> Addend {
+    Addend { low: v_diff(p.y, p.x, 2), high: v_sum(p.y, p.x), z: p.z,
+        twice_dt: v_mul(v_pack(TWICE_D), p.t) }
+}
+
+fn v_mixed(a: VerifyPoint, b: Addend) -> VerifyPoint {
+    let low = v_mul(v_diff(a.y, a.x, 2), b.low);
+    let high = v_mul(v_sum(a.y, a.x), b.high);
+    let tt = v_mul(a.t, b.twice_dt);
+    let zz = v_mul(a.z, b.z);
+    let twice = v_sum(zz, zz);
+    let e = v_diff(high, low, 2);
+    let f = v_diff(twice, tt, 2);
+    let g = v_sum(twice, tt);
+    let h = v_sum(high, low);
+    VerifyPoint { x: v_mul(e, f), y: v_mul(g, h), z: v_mul(f, g), t: v_mul(e, h) }
+}
+
+// Fixed-base comb for public verification. Columns 0..3 are
+// 2^(64*j) B, columns 4..7 are 2^(64*j) (-A). Store every subset sum,
+// once per configured key. No signatures, tokens or decisions are stored.
+pub fn prepare(key: &[u8; 32]) -> Prepared {
+    let zero = v_pack_point(identity());
+    let mut table = [zero; 256];
+    let mut bytes = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        invariant forall |j in 0..i| bytes[j] == key[j]
+        decreases 32 - i
+    {
+        bytes[i] = key[i];
+        i += 1;
+    }
+    let signer = match decode(&key, false) {
+        Some(point) => point,
+        None => {
+            return Prepared { key: bytes, table: None };
+        }
+    };
+    if small_order(signer) {
+        return Prepared { key: bytes, table: None };
+    }
+    let mut col = v_pack_point(BASE);
+    let mut width: usize = 1;
+    while width <= 128
+        invariant width >= 1 && width <= 256
+        decreases 256 - width
+    {
+        if width == 16 {
+            col = v_pack_point(negate(signer));
+        }
+        i = 0;
+        while i < width
+            invariant i <= width && width <= 128
+            decreases width - i
+        {
+            table[width + i] = v_add(table[i], col);
+            i += 1;
+        }
+        if width != 8 && width != 128 {
+            i = 0;
+            while i < 64
+                invariant i <= 64
+                decreases 64 - i
+            {
+                col = v_double(col);
+                i += 1;
+            }
+        }
+        width += width;
+    }
+    let mut addends = [v_addend(zero); 256];
+    i = 0;
+    while i < 256
+        invariant i <= 256
+        decreases 256 - i
+    {
+        addends[i] = v_addend(table[i]);
+        i += 1;
+    }
+    Prepared { key: bytes, table: Some(addends) }
+}
+
+fn v_column(s: &[u8; 32], pos: usize) -> u8
+    requires pos < 64
+{
+    let i = pos / 8;
+    let n = (pos % 8) as u32;
+    ((s[i] >> n) & 1) | (((s[i + 8] >> n) & 1) <<% 1)
+        | (((s[i + 16] >> n) & 1) <<% 2) | (((s[i + 24] >> n) & 1) <<% 3)
+}
+
+pub fn verify_prepared(p: &Prepared, key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool {
+    let table = match p.table {
+        Some(t) => t,
+        None => {
+            return false;
+        }
+    };
+    if s[31] > 16 || !below_order(&s) || !is_canonical(&r) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        invariant forall |j in 0..i| p.key[j] == key[j]
+        decreases 32 - i
+    {
+        if p.key[i] != key[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let nonce = match decode(&r, true) {
+        Some(point) => point,
+        None => {
+            return false;
+        }
+    };
+    if small_order(nonce) {
+        return false;
+    }
+    let k = v_reduce(&challenge);
+    let mut sum = v_pack_point(identity());
+    let mut pos: usize = 64;
+    while pos > 0
+        invariant pos <= 64
+        decreases pos
+    {
+        pos -= 1;
+        let index = v_column(&s, pos) | (v_column(&k, pos) <<% 4);
+        sum = v_mixed(v_double(sum), table[index as usize]);
+    }
+    same(v_unpack_point(sum), nonce)
 }

@@ -65,3 +65,48 @@ example verify_equation(KAT_P, KAT_P, KAT_ORDER, [0u8; 64]) == false;
 example basepoint_bytes([0u8; 32]) == KAT_ONE;
 example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U_HIGH) == KAT_X25519_OUT;
 example montgomery_mul_clamped(KAT_X25519_SCALAR, [0u8; 32]) == [0u8; 32];
+
+#[derive(Copy)]
+pub struct VerifyPoint {
+    x: [u64; 5],
+    y: [u64; 5],
+    z: [u64; 5],
+    t: [u64; 5],
+}
+
+/// Public point in the form used by complete mixed addition.
+#[derive(Copy)]
+pub struct Addend {
+    low: [u64; 5],
+    high: [u64; 5],
+    z: [u64; 5],
+    twice_dt: [u64; 5],
+}
+
+/// Opaque public precomputation. Only prepare can build the table. Bind
+/// every use to the original 32 bytes, including the sign bit.
+pub struct Prepared {
+    key: [u8; 32],
+    table: Option<[Addend; 256]>,
+}
+
+pub spec fn bound_key(p: Prepared) -> [u8; 32] {
+    p.key
+}
+
+pub spec fn disabled(key: [u8; 32]) -> Prepared {
+    Prepared { key: key, table: None }
+}
+
+pub fn prepare(key: &[u8; 32]) -> Prepared
+    ensures forall |j in 0..32| result.key[j] == key[j];
+
+example prepare([0u8; 32]) == disabled([0u8; 32]);
+example prepare([0u8; 32]) != disabled([1u8; 32]);
+
+pub fn verify_prepared(p: &Prepared, key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool
+    ensures result ==> s[31] <= 16
+    ensures result ==> forall |j in 0..32| p.key[j] == key[j];
+
+example verify_prepared(disabled([0u8; 32]), KAT_KEY, KAT_R, KAT_S, KAT_CHALLENGE) == false;
+example verify_prepared(disabled([0u8; 32]), KAT_KEY, KAT_R, [255u8; 32], KAT_CHALLENGE) != true;
